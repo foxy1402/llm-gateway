@@ -64,14 +64,6 @@ const defaultAttemptBackoffBase = 100 * time.Millisecond
 // attemptBackoffCap bounds the exponential inter-attempt delay.
 const attemptBackoffCap = 2 * time.Second
 
-// maxEgressDialRetries bounds how many times ONE attempt re-dials through a
-// fresh egress pick after a transport-level failure through a pool proxy
-// (see the retry loop around dispatch.Do in ServeHTTP). Small and fixed
-// rather than scaled to pool size: enough to route around one or two bad
-// entries without turning a large, mostly-dead pool into a long serial stall
-// before the existing account/provider-level rotation ever gets a turn.
-const maxEgressDialRetries = 2
-
 type Proxy struct {
 	registry *registry.Registry
 	store    *store.Store
@@ -105,8 +97,9 @@ type Proxy struct {
 	attemptBackoffBase time.Duration
 	// proxyClients caches one client per egress proxy URL (see egress.go). Built
 	// lazily on first use and never invalidated: a pool entry that's edited or
-	// removed just stops being handed out by registry.NextProxy, and a handful
-	// of idle transports is cheaper than rebuilding one per request.
+	// deleted is simply never looked up again (pins to it are cleared, and
+	// disabled/cooling entries are skipped before clientFor runs), and a
+	// handful of idle transports is cheaper than rebuilding one per request.
 	proxyMu      sync.Mutex
 	proxyClients map[string]*http.Client
 	// logWG tracks the fire-and-forget request-log goroutines started by p.log
@@ -380,6 +373,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request, endpoint strin
 	journalText := func() string {
 		return strings.Join(attemptJournal, "; ")
 	}
+	// withAttempts folds the attempt journal into a SERVED (2xx) row's error
+	// field. Skipped/rotated attempts (dead pinned proxy, retryable statuses)
+	// write no log row of their own, so without this they'd be invisible
+	// whenever a later attempt succeeded — the 200 row is the only trace.
+	withAttempts := func(errMsg string) string {
+		if len(attemptJournal) == 0 {
+			return errMsg
+		}
+		note := "attempts: " + journalText()
+		if errMsg != "" {
+			note += "; " + errMsg
+		}
+		return note
+	}
 
 	// cancelAttempt releases the current iteration's attempt context. Declared
 	// OUTSIDE the loop as a no-op and re-armed per iteration: early continues
@@ -643,47 +650,31 @@ attemptLoop:
 		upReq.Header.Set("Accept", "text/event-stream, application/json")
 		upReq.Header.Set("X-Accel-Buffering", "no")
 
-		// Egress selection is per ATTEMPT, not per client request: rotating here
-		// means a retry after a per-IP 429 leaves from a different address, which
-		// is exactly the failure the pool exists for. The heals below reuse this
-		// same client so a healed retry doesn't hop IPs mid-conversation with an
-		// upstream that just accepted the connection.
-		egress := p.egressFor(upstream, combo)
+		// Egress selection is per KEY (per account): a key with a proxy_id pin
+		// always dials through that exact pool entry; an unpinned key dials
+		// direct. The heals below reuse this same client so a healed retry
+		// doesn't hop IPs mid-conversation with an upstream that just accepted
+		// the connection.
+		egress, egressUsable := p.egressForAccount(account)
+		if !egressUsable {
+			// The key is pinned to a proxy that is deleted/disabled/cooling.
+			// Skip the key for this request — NEVER substitute a direct dial,
+			// which would silently defeat the pin. The first transport failure
+			// through a pinned proxy cools it (below), so sibling keys sharing
+			// the same dead pin skip here without dialing it again.
+			journal("%s: key %s pinned proxy %s unavailable — skipping key", logID, account.Label, account.ProxyID)
+			// Burn the key for THIS request: the pin can't recover mid-request
+			// (cooldown outlasts it), and without this NextAccount would keep
+			// re-discovering the same skipped key and spin the attempt budget.
+			triedAccounts[account.ID] = true
+			cancelAttempt()
+			continue
+		}
 		dispatch := egress.client
 
 		start := time.Now()
 		dispatchedLast = true
 		resp, err := dispatch.Do(upReq)
-		// A transport failure through a POOL PROXY (dead exit node, connection
-		// refused, proxy-side timeout) implicates the proxy, not this account or
-		// even the upstream endpoint — unlike a direct-dial transport failure,
-		// where every account shares the same unreachable URL and retrying can't
-		// help, a different egress pick has a real chance of succeeding here. Give
-		// this exact attempt (same account, same request body) a bounded number of
-		// fresh egress picks before falling through to the account/provider-level
-		// failure handling below — otherwise a single bad proxy in an otherwise
-		// healthy pool hard-fails every request it happens to draw, most visibly
-		// for a direct (non-combo) call to a single-account provider, which has no
-		// other fallback at all.
-		for retry := 0; err != nil && egress.proxyID != "" && retry < maxEgressDialRetries; retry++ {
-			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
-				break // client already gone; let the abort check below handle it
-			}
-			p.registry.Health().RecordProxyFailure(egress.proxyID)
-			slog.Warn("egress dispatch failed, retrying with a different proxy",
-				"provider", logID, "egress", egressForLog(egress.label), "err", err)
-			journal("%s: egress %s failed (%v), retrying on another proxy", logID, egressForLog(egress.label), err)
-			egress = p.egressFor(upstream, combo)
-			dispatch = egress.client
-			retryReq, buildErr := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(body))
-			if buildErr != nil {
-				break // shouldn't happen (same URL/body that just built fine above)
-			}
-			retryReq.Header = upReq.Header.Clone()
-			upReq = retryReq
-			start = time.Now()
-			resp, err = dispatch.Do(upReq)
-		}
 		if err != nil {
 			// Client-initiated abort (Esc) or parent deadline: the caller is gone, so
 			// rotating to another provider is wasted and would even fire after the
@@ -693,23 +684,18 @@ attemptLoop:
 				return
 			}
 			// Transport-level failure (conn refused, dial timeout, header timeout):
-			// the endpoint itself is unreachable, not the key. Cool down at the
-			// *provider* level (all accounts share the same URL and would fail the
-			// same way) and rotate to the next member. Do NOT penalize for
-			// context.DeadlineExceeded on the client side (#2, #11).
+			// the endpoint itself is unreachable, not the key.
 			//
 			// Passive proxy health: only a transport error through a pool entry can
 			// implicate the PROXY (an HTTP status, even 429/5xx, proves the proxy
-			// forwarded fine). A failed entry cools down so the next attempt rotates
-			// to a sibling — no background probes needed. This is the LAST egress
-			// attempted (after any retries just above), so the right one is charged.
+			// forwarded fine). A failed pinned entry cools down, so the very next
+			// key sharing that pin skips without dialing (see egressUsable above) —
+			// no background probes needed.
 			//
-			// Charge the PROVIDER only when the failure cannot be pinned on a proxy.
-			// The retry loop above already concluded a pool-proxy fault, so also
-			// cooling the provider took a healthy upstream — every one of its keys —
-			// out of rotation for the full cooldown because of a dead proxy entry. A
-			// fully-dead pool falls back to a direct dial (proxyID == ""), where the
-			// provider charge is the correct attribution.
+			// Charge the PROVIDER only on a direct dial (proxyID == "") — a pinned
+			// proxy fault says nothing about the upstream, and cooling every key
+			// because one proxy died would be the old round-robin blast radius all
+			// over again.
 			//
 			// A pure TIMEOUT (net.Error.Timeout(): header timeout on an upstream slow
 			// to emit its first token, e.g. a long-reasoning model with TTFT > the
@@ -727,12 +713,19 @@ attemptLoop:
 			}
 			slog.Warn("upstream dispatch failed", "provider", logID, "egress", egressForLog(egress.label), "err", err)
 			journal("%s: transport error via %s: %v", logID, egressForLog(egress.label), err)
-			if plan == nil {
+			// A transport failure through a PINNED proxy implicates the proxy, not
+			// the endpoint — sibling keys on a different egress (direct or another
+			// pin) may still reach it, so rotate on exactly like the retryable-status
+			// path below. A direct-dial transport failure still fails fast: the
+			// endpoint itself is unreachable and every key would fail identically.
+			if plan == nil && egress.proxyID == "" {
 				writeError(w, http.StatusBadGateway, "upstream request failed", "gateway_error")
 				p.log(info.Model, logID, endpoint, http.StatusBadGateway, time.Since(start), err.Error(), nil, nil, nil, upstreamURL, string(body), "", "")
 				return
 			}
-			triedProviders[upstream.ID] = true
+			if egress.proxyID == "" {
+				triedProviders[upstream.ID] = true
+			}
 			cancelAttempt()
 			continue
 		}
@@ -959,7 +952,7 @@ attemptLoop:
 					errMsg = streamErr.Error()
 				}
 			}
-			p.log(info.Model, logID, endpoint, 200, time.Since(start), errMsg, promptTokens, completionTokens, cachedTokens, logURL, string(body), "", healNote)
+			p.log(info.Model, logID, endpoint, 200, time.Since(start), withAttempts(errMsg), promptTokens, completionTokens, cachedTokens, logURL, string(body), "", healNote)
 			return
 		}
 
@@ -1028,7 +1021,7 @@ attemptLoop:
 		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(respBody)
-		p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), "", promptTokens, completionTokens, cachedTokens, logURL, string(body), string(respBody), healNote)
+		p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), withAttempts(""), promptTokens, completionTokens, cachedTokens, logURL, string(body), string(respBody), healNote)
 		return
 	}
 

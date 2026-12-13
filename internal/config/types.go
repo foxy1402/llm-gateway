@@ -19,6 +19,13 @@ type Account struct {
 	// for this key's requests, overriding the provider default and skipping
 	// smart-mode auto-detection entirely. Empty = inherit (see Provider.TokenParamMode).
 	TokenParamMode string `json:"token_param_mode,omitempty"`
+	// ProxyID pins this key's egress to ONE pool entry from the proxies table —
+	// every request dispatched with this key leaves through that exact proxy,
+	// deterministically. Empty (default) = direct dial from the gateway's own
+	// address. A pin whose pool entry was deleted, disabled, or is cooling down
+	// makes the key unusable for that request (the rotation skips it) — the
+	// gateway never silently substitutes its own IP for a pinned one.
+	ProxyID string `json:"proxy_id,omitempty"`
 }
 
 // Provider is an upstream endpoint plus the pool of accounts and known models the
@@ -44,11 +51,6 @@ type Provider struct {
 	// means "auto": pass through whatever the client sent, and self-heal via
 	// detection + a learned per-account cache if the model rejects it.
 	TokenParamMode string `json:"token_param_mode,omitempty"`
-	// ProxyRotate sends this provider's upstream calls through the shared proxy
-	// pool, advancing one proxy per attempt (see internal/proxy/egress.go). Off
-	// by default: only a minority of upstreams rate-limit per source IP, and
-	// routing the rest through a proxy just adds a hop and a failure mode.
-	ProxyRotate bool `json:"proxy_rotate,omitempty"`
 }
 
 // ProxyEntry is one egress proxy in the rotation pool. URL carries the scheme,
@@ -91,9 +93,6 @@ type Combo struct {
 	Rotation    RotationPolicy `json:"rotation"`
 	Members     []ComboMember  `json:"members"` // provider+model in position order
 	Enabled     bool           `json:"enabled"`
-	// ProxyRotate routes every attempt this combo makes through the proxy pool,
-	// whatever the member provider's own setting is (see Provider.ProxyRotate).
-	ProxyRotate bool `json:"proxy_rotate,omitempty"`
 }
 
 type LogEntry struct {

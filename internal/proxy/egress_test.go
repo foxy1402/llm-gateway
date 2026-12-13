@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,84 +47,89 @@ func TestValidateProxyURL(t *testing.T) {
 	}
 }
 
-// egressFor must not route anything through the pool unless the provider or
-// the combo explicitly opted in — the extra hop is pure downside otherwise.
-func TestEgressForOptInOnly(t *testing.T) {
+// egressForAccount is the per-key egress contract: an unpinned key dials
+// direct, a pinned key dials through ITS pool entry — and a pin that cannot be
+// honored (deleted, disabled, cooling) reports usable=false so the caller skips
+// the key instead of silently substituting the gateway's own IP.
+func TestEgressForAccountPin(t *testing.T) {
 	upstream := httptest.NewServer(nil)
 	defer upstream.Close()
 	provs := []config.Provider{{ID: "p", BaseURL: upstream.URL, AuthKey: "k", Model: "m", Weight: 1, Enabled: true}}
-	px, _, _ := newTestStack(t, upstream, provs, nil)
-
-	plain := &config.Provider{ID: "p"}
-	got := px.egressFor(plain, nil)
-	if got.client != px.client || got.label != "" || got.proxyID != "" {
-		t.Fatal("opted-out provider must dial out directly")
+	px, st, reg := newTestStack(t, upstream, provs, nil)
+	if err := st.UpsertProxy(config.ProxyEntry{ID: "px-1", Label: "one", URL: "http://1.2.3.4:8080", Enabled: true, Position: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertProxy(config.ProxyEntry{ID: "px-off", Label: "off", URL: "http://5.6.7.8:8080", Enabled: false, Position: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Reload(st); err != nil {
+		t.Fatal(err)
 	}
 
-	// Opted in, but nothing in the pool: direct fallback (the request still
-	// gets served, just from the gateway's own IP).
-	optIn := &config.Provider{ID: "p", ProxyRotate: true}
-	got = px.egressFor(optIn, nil)
-	if got.client != px.client || got.label != "" || got.proxyID != "" {
-		t.Fatal("empty pool must fall back to direct dial")
+	// Unpinned key → direct.
+	got, usable := px.egressForAccount(config.Account{ID: "p:a1", Label: "a1"})
+	if !usable || got.client != px.client || got.label != "" || got.proxyID != "" {
+		t.Fatal("unpinned key must dial out directly")
 	}
 
-	// Opt in via the combo flag alone — the member provider's own setting
-	// doesn't matter then.
-	combo := &config.Combo{ID: "c", ProxyRotate: true}
-	_ = px.egressFor(optIn, combo) // pool assertions live in TestNextProxyRotation
+	// Pinned key → its own pool entry's client.
+	got, usable = px.egressForAccount(config.Account{ID: "p:a2", Label: "a2", ProxyID: "px-1"})
+	if !usable {
+		t.Fatal("pinned key with a healthy pool entry must be usable")
+	}
+	if got.client == px.client || got.proxyID != "px-1" || got.label != "one" {
+		t.Fatalf("pinned key must dial through its entry, got %+v", got)
+	}
+
+	// Pin to an entry that isn't in the pool (deleted, or a stale import).
+	if _, usable = px.egressForAccount(config.Account{Label: "a3", ProxyID: "px-ghost"}); usable {
+		t.Fatal("pin to a missing pool entry must be unusable, not a direct fallback")
+	}
+
+	// Pin to a disabled entry.
+	if _, usable = px.egressForAccount(config.Account{Label: "a4", ProxyID: "px-off"}); usable {
+		t.Fatal("pin to a disabled pool entry must be unusable")
+	}
+
+	// Pin to a cooling entry (transport failure booked against it).
+	reg.Health().RecordProxyFailure("px-1")
+	if _, usable = px.egressForAccount(config.Account{Label: "a5", ProxyID: "px-1"}); usable {
+		t.Fatal("pin to a cooling pool entry must be unusable for the request")
+	}
+	reg.Health().RecordProxySuccess("px-1")
+	if _, usable = px.egressForAccount(config.Account{Label: "a6", ProxyID: "px-1"}); !usable {
+		t.Fatal("pin must become usable again once the cooldown clears")
+	}
 }
 
-// NextProxy must cycle through enabled entries, skipping disabled ones, and
-// report !ok when there is nothing usable.
-func TestNextProxyRotation(t *testing.T) {
+// ProxyByID is the pin lookup: exact-ID resolution over the loaded snapshot.
+func TestProxyByID(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(context.Background(), filepath.Join(dir, "t.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-
+	if err := st.UpsertProxy(config.ProxyEntry{ID: "px-1", Label: "one", URL: "http://1.2.3.4:8080", Enabled: true, Position: 0}); err != nil {
+		t.Fatal(err)
+	}
 	r := registry.New()
 	if err := r.Reload(st); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := r.NextProxy(); ok {
-		t.Fatal("empty pool must report ok=false")
+	got, ok := r.ProxyByID("px-1")
+	if !ok || got.URL != "http://1.2.3.4:8080" {
+		t.Fatalf("ProxyByID lost the entry: %+v ok=%v", got, ok)
 	}
-
-	for _, e := range []config.ProxyEntry{
-		{ID: "px-1", Label: "one", URL: "http://1.2.3.4:8080", Enabled: true, Position: 0},
-		{ID: "px-2", Label: "two", URL: "http://5.6.7.8:8080", Enabled: false, Position: 1},
-		{ID: "px-3", Label: "three", URL: "socks5://user:pass@9.9.9.9:1080", Enabled: true, Position: 2},
-	} {
-		if err := st.UpsertProxy(e); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := r.Reload(st); err != nil {
-		t.Fatal(err)
-	}
-	// Disabled entry never surfaces; enabled ones alternate.
-	seen := map[string]int{}
-	for i := 0; i < 4; i++ {
-		e, ok := r.NextProxy()
-		if !ok {
-			t.Fatal("pool with enabled entries must report ok=true")
-		}
-		seen[e.ID]++
-		if e.ID == "px-2" {
-			t.Fatal("disabled proxy must never be handed out")
-		}
-	}
-	if seen["px-1"] != 2 || seen["px-3"] != 2 {
-		t.Fatalf("expected even rotation across px-1/px-3, got %v", seen)
+	if _, ok := r.ProxyByID("px-nope"); ok {
+		t.Fatal("ProxyByID must report a missing entry, not a zero value")
 	}
 }
 
-// The pool must survive an export/import round trip — proxies were previously
-// missing from ExportSQL's column/table lists, silently resetting pool +
-// proxy_rotate flags on every restore.
+// The pool and the per-key pins must survive an export/import round trip —
+// columns were previously missing from ExportSQL's lists, silently resetting
+// pool and pins on every restore (the same failure that once lost
+// token_param_mode).
 func TestProxyPoolExportImportRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(context.Background(), filepath.Join(dir, "a.db"))
@@ -131,13 +137,16 @@ func TestProxyPoolExportImportRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if err := st.UpsertProvider(config.Provider{ID: "p", BaseURL: "https://x", AuthKey: "k", Model: "m", Weight: 1, Enabled: true, ProxyRotate: true}); err != nil {
+	if err := st.SaveProviderWithAccounts(config.Provider{ID: "p", BaseURL: "https://x", AuthKey: "k", Model: "m", Weight: 1, Enabled: true}, []config.Account{
+		{ID: "p:pin", ProviderID: "p", Label: "pinned", AuthKey: "k1", Enabled: true, Weight: 1, ProxyID: "px-1"},
+		{ID: "p:free", ProviderID: "p", Label: "direct", AuthKey: "k2", Enabled: true, Weight: 1},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.UpsertProxy(config.ProxyEntry{ID: "px-1", Label: "one", URL: "socks5://user:pass@1.2.3.4:1080", Enabled: true, Position: 0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertCombo(config.Combo{ID: "c", Rotation: config.RoundRobin, Members: []config.ComboMember{{ProviderID: "p"}}, Enabled: true, ProxyRotate: true}); err != nil {
+	if err := st.UpsertCombo(config.Combo{ID: "c", Rotation: config.RoundRobin, Members: []config.ComboMember{{ProviderID: "p"}}, Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -164,45 +173,50 @@ func TestProxyPoolExportImportRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p == nil || !p.ProxyRotate {
-		t.Fatalf("provider proxy_rotate lost on export/import: %+v", p)
+	if p == nil || len(p.Accounts) != 2 {
+		t.Fatalf("accounts lost on export/import: %+v", p)
 	}
-	c, err := st2.GetCombo("c")
-	if err != nil {
+	byID := map[string]config.Account{}
+	for _, a := range p.Accounts {
+		byID[a.ID] = a
+	}
+	if a := byID["p:pin"]; a.ProxyID != "px-1" {
+		t.Fatalf("account proxy_id pin lost on export/import: %+v", a)
+	}
+	if a := byID["p:free"]; a.ProxyID != "" {
+		t.Fatalf("unpinned account gained a pin on export/import: %+v", a)
+	}
+	if _, err := st2.GetCombo("c"); err != nil {
 		t.Fatal(err)
-	}
-	if c == nil || !c.ProxyRotate {
-		t.Fatalf("combo proxy_rotate lost on export/import: %+v", c)
 	}
 }
 
-// TestEgressProxyEndToEnd: a provider with ProxyRotate on must actually dial
-// the upstream through a CONNECT tunnel — a local HTTP proxy that records the
-// raw target proves the request leaves via the pool, not directly.
+// TestEgressProxyEndToEnd: a key PINNED to a pool entry must actually dial the
+// upstream through that forward proxy, and an unpinned key of the same provider
+// must dial direct — per-key isolation in one request stream.
 func TestEgressProxyEndToEnd(t *testing.T) {
-	var directHost string
+	var mu sync.Mutex
+	viaProxy, upstreamHits := 0, 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		directHost = r.URL.Path
+		mu.Lock()
+		upstreamHits++
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"id":"chatcmpl-px","created":1,"model":"m","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
 	}))
 	defer upstream.Close()
 
-	var gotConnect string
 	fwd := &http.Transport{DisableCompression: true}
 	tunnel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		viaProxy++
+		mu.Unlock()
 		// http.Transport speaks plain-HTTP forward-proxying (absolute URI),
 		// not CONNECT, for http:// targets.
-		if r.Method == http.MethodConnect {
-			gotConnect = r.Host
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
 		if r.URL == nil || r.URL.Host == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		gotConnect = r.URL.Host
 		out, err := fwd.RoundTrip(r)
 		if err != nil {
 			w.WriteHeader(http.StatusBadGateway)
@@ -221,7 +235,10 @@ func TestEgressProxyEndToEnd(t *testing.T) {
 	}
 	defer st.Close()
 
-	if err := st.UpsertProvider(config.Provider{ID: "p", BaseURL: upstream.URL, AuthKey: "k", Model: "m", Weight: 1, Enabled: true, ProxyRotate: true}); err != nil {
+	if err := st.SaveProviderWithAccounts(config.Provider{ID: "p", BaseURL: upstream.URL, Model: "m", Weight: 1, Enabled: true}, []config.Account{
+		{ID: "p:pin", ProviderID: "p", Label: "pinned", AuthKey: "k1", Enabled: true, Weight: 1, ProxyID: "px-1"},
+		{ID: "p:free", ProviderID: "p", Label: "direct", AuthKey: "k2", Enabled: true, Weight: 1},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.UpsertProxy(config.ProxyEntry{ID: "px-1", Label: "local", URL: tunnel.URL, Enabled: true, Position: 0}); err != nil {
@@ -235,25 +252,33 @@ func TestEgressProxyEndToEnd(t *testing.T) {
 	px := New(reg, st, 5*time.Second)
 	defer px.WaitLogs()
 
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"p","messages":[{"role":"user","content":"hi"}],"stream":false}`))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	px.ServeHTTP(rec, req, registry.EndpointChatCompletions)
-	if rec.Code != 200 {
-		t.Fatalf("status: %d body=%s", rec.Code, rec.Body.String())
+	// Request 1 → whichever account rotation picks first; drive BOTH keys by
+	// sending two requests (round-robin guarantees one of each across the pair).
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"p","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		px.ServeHTTP(rec, req, registry.EndpointChatCompletions)
+		if rec.Code != 200 {
+			t.Fatalf("request %d status: %d body=%s", i, rec.Code, rec.Body.String())
+		}
 	}
-	if directHost != "" && gotConnect == "" {
-		t.Fatal("request went direct to upstream — proxied attempt never hit the tunnel")
+	mu.Lock()
+	defer mu.Unlock()
+	// Two requests, both reached the upstream, but exactly one went through the
+	// pinned key's tunnel — the unpinned key dialed direct.
+	if upstreamHits != 2 {
+		t.Fatalf("expected 2 upstream hits, got %d", upstreamHits)
 	}
-	if gotConnect == "" {
-		t.Fatalf("proxy tunnel saw no request (direct=%q proxied=%q)", directHost, gotConnect)
+	if viaProxy != 1 {
+		t.Fatalf("expected exactly 1 request via the pinned proxy (the other must be direct), got %d", viaProxy)
 	}
 }
 
 // TestProxyPassiveHealthSkipsCooling: a transport failure through one entry
-// cools it down so rotation skips it, while a sibling keeps serving — and an
-// HTTP status (even 429) must NOT cool the proxy, since the proxy demonstrably
-// forwarded the request.
+// cools it down (keys pinned to it are skipped), a sibling entry keeps serving
+// its own pinned keys, and an HTTP status (even 429) must NOT cool the proxy,
+// since the proxy demonstrably forwarded the request.
 func TestProxyPassiveHealthSkipsCooling(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(context.Background(), filepath.Join(dir, "t.db"))
@@ -275,16 +300,13 @@ func TestProxyPassiveHealthSkipsCooling(t *testing.T) {
 	}
 	r.Health().Configure(60, []int{429})
 
-	// Transport failure through px-1: rotation must skip it until cooldown ends.
+	// Transport failure through px-1: it must cool down while px-2 stays fine.
 	r.Health().RecordProxyFailure("px-1")
-	for i := 0; i < 4; i++ {
-		got, ok := r.NextProxy()
-		if !ok {
-			t.Fatal("sibling px-2 must keep serving while px-1 cools down")
-		}
-		if got.ID != "px-2" {
-			t.Fatalf("cooling proxy must be skipped, got %q", got.ID)
-		}
+	if r.Health().IsProxyAvailable("px-1") {
+		t.Fatal("cooling proxy must report unavailable")
+	}
+	if !r.Health().IsProxyAvailable("px-2") {
+		t.Fatal("sibling proxy must be unaffected by px-1's cooldown")
 	}
 
 	// Unknown (never-tried) proxies are eligible — no data means no verdict.
@@ -295,18 +317,10 @@ func TestProxyPassiveHealthSkipsCooling(t *testing.T) {
 		t.Fatal("unknown proxy must report seen=false for the dashboard")
 	}
 
-	// Success clears the cooldown: px-1 rejoins rotation.
+	// Success clears the cooldown.
 	r.Health().RecordProxySuccess("px-1")
-	seen := map[string]bool{}
-	for i := 0; i < 4; i++ {
-		got, ok := r.NextProxy()
-		if !ok {
-			t.Fatal("pool should serve again after success clears cooldown")
-		}
-		seen[got.ID] = true
-	}
-	if !seen["px-1"] || !seen["px-2"] {
-		t.Fatalf("both proxies should rotate again after recovery, got %v", seen)
+	if !r.Health().IsProxyAvailable("px-1") {
+		t.Fatal("success must clear a proxy cooldown")
 	}
 }
 
@@ -369,37 +383,21 @@ func TestProxyTransportWarmsTransport(t *testing.T) {
 	}
 }
 
-// TestEgressRetriesDeadProxyWithSibling: a direct (non-combo), single-account
-// provider has no other fallback if a transport-level failure through a pool
-// proxy is treated as "upstream unreachable" — but the failure is proxy-
-// specific, not upstream-specific, and a healthy sibling proxy should let the
-// request succeed instead of surfacing a 502 to the caller.
-func TestEgressRetriesDeadProxyWithSibling(t *testing.T) {
+// TestPinnedProxyDeadSkipsKey: a key pinned to a dead proxy is skipped for the
+// request and a sibling key (unpinned → direct) serves it — the failure is the
+// PROXY's, so the account must not be cooled down, and the journal must name
+// the dead pin.
+func TestPinnedProxyDeadSkipsKey(t *testing.T) {
+	var mu sync.Mutex
+	upstreamHits := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamHits++
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"id":"chatcmpl-px","created":1,"model":"m","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
 	}))
 	defer upstream.Close()
-
-	// A live forward proxy that actually reaches upstream.
-	var aliveHits int
-	fwd := &http.Transport{DisableCompression: true}
-	alive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL == nil || r.URL.Host == "" {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		aliveHits++
-		out, err := fwd.RoundTrip(r)
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		defer out.Body.Close()
-		w.WriteHeader(out.StatusCode)
-		_, _ = io.Copy(w, out.Body)
-	}))
-	defer alive.Close()
 
 	// A "dead" proxy: a server we bind then immediately close, so dialing it
 	// hard-fails at the transport level (connection refused), exactly like a
@@ -408,46 +406,123 @@ func TestEgressRetriesDeadProxyWithSibling(t *testing.T) {
 	deadURL := dead.URL
 	dead.Close()
 
-	dir := t.TempDir()
-	st, err := store.Open(context.Background(), filepath.Join(dir, "px.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	if err := st.UpsertProvider(config.Provider{ID: "p", BaseURL: upstream.URL, AuthKey: "k", Model: "m", Weight: 1, Enabled: true, ProxyRotate: true}); err != nil {
-		t.Fatal(err)
-	}
-	// Position the dead entry first so the very first pick fails and must retry.
+	provs := []config.Provider{{ID: "p", BaseURL: upstream.URL, Model: "m", Weight: 1, Enabled: true}}
+	px, st, reg := newTestStack(t, upstream, provs, nil)
 	if err := st.UpsertProxy(config.ProxyEntry{ID: "px-dead", Label: "dead", URL: deadURL, Enabled: true, Position: 0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertProxy(config.ProxyEntry{ID: "px-alive", Label: "alive", URL: alive.URL, Enabled: true, Position: 1}); err != nil {
+	// TWO keys pinned to the dead proxy plus one direct key: whichever account
+	// rotation picks first, a pinned key gets dispatched (dial fails → the proxy
+	// cools down) and the OTHER pinned key is then skipped without dialing —
+	// producing the "pinned proxy" skip journal — while the direct key serves.
+	// One request isn't enough to deterministically reach the pinned key: the
+	// rotation counter starts offset, so an unlucky first pick lands on the
+	// direct key and the pinned one is never tried.
+	if err := st.ReplaceAccounts("p", []config.Account{
+		{ID: "p:pin", ProviderID: "p", Label: "pinned1", AuthKey: "k1", Enabled: true, Weight: 1, ProxyID: "px-dead"},
+		{ID: "p:pin2", ProviderID: "p", Label: "pinned2", AuthKey: "k2", Enabled: true, Weight: 1, ProxyID: "px-dead"},
+		{ID: "p:free", ProviderID: "p", Label: "direct", AuthKey: "k3", Enabled: true, Weight: 1},
+	}); err != nil {
 		t.Fatal(err)
 	}
-
-	reg := registry.New()
 	if err := reg.Reload(st); err != nil {
 		t.Fatal(err)
 	}
-	px := New(reg, st, 5*time.Second)
-	defer px.WaitLogs()
 
-	// Single-account, non-combo (plan == nil) request: this is exactly the
-	// path that previously wrote a 502 on the first transport failure with no
-	// retry, even with a perfectly healthy sibling proxy in the pool.
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"p","messages":[{"role":"user","content":"hi"}],"stream":false}`))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	px.ServeHTTP(rec, req, registry.EndpointChatCompletions)
-	if rec.Code != 200 {
-		t.Fatalf("status: %d body=%s (dead proxy must not surface as a hard failure when a healthy sibling exists)", rec.Code, rec.Body.String())
+	// Two consecutive requests: with 3 accounts each request advances rotation,
+	// so both requests together exercise a pinned key exactly once regardless
+	// of the counter's starting offset.
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"p","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		px.ServeHTTP(rec, req, registry.EndpointChatCompletions)
+		if rec.Code != 200 {
+			t.Fatalf("request %d: a dead pinned proxy must skip its key, not fail the request: %d body=%s", i+1, rec.Code, rec.Body.String())
+		}
 	}
-	if aliveHits == 0 {
-		t.Fatal("request never made it through the sibling proxy")
+	mu.Lock()
+	served := upstreamHits
+	mu.Unlock()
+	if served != 2 {
+		t.Fatalf("each request must be served exactly once by the direct key, got %d upstream hits", served)
 	}
+	// The dead proxy's failure was booked (dial failed) — it cools down.
 	if reg.Health().IsProxyAvailable("px-dead") {
 		t.Fatal("the dead proxy's failure must be recorded so it cools down")
+	}
+	// The KEYS must NOT be penalized: the pin's proxy died, the keys are fine.
+	for _, acct := range []string{"p:pin", "p:pin2"} {
+		if !reg.Health().IsAccountAvailable("p", acct) {
+			t.Fatalf("a dead pinned proxy must not cool down the key itself (%s)", acct)
+		}
+	}
+	// The journal must name the pin so the dashboard row explains the skip.
+	// Query by ErrorsOnly only: provider_used stores "p[label]" (logID), so an
+	// exact ProviderID="p" filter would miss every row.
+	px.WaitLogs()
+	rows, err := st.QueryLogs(config.LogFilter{ErrorsOnly: true, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, row := range rows {
+		if strings.Contains(row.Error, "pinned proxy") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected the journal to name the dead pin; got %+v", rows)
+	}
+}
+
+// TestAllKeysPinnedToDeadProxyFailsExplicitly: when EVERY key shares one dead
+// pin there is no fallback — the request fails, but with a journal that names
+// the proxy rather than an opaque "all upstreams failed".
+func TestAllKeysPinnedToDeadProxyFailsExplicitly(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer upstream.Close()
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	provs := []config.Provider{{ID: "p", BaseURL: upstream.URL, Model: "m", Weight: 1, Enabled: true}}
+	px, st, _ := newTestStack(t, upstream, provs, nil)
+	if err := st.UpsertProxy(config.ProxyEntry{ID: "px-dead", Label: "dead", URL: deadURL, Enabled: true, Position: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplaceAccounts("p", []config.Account{
+		{ID: "p:a1", ProviderID: "p", Label: "a1", AuthKey: "k1", Enabled: true, Weight: 1, ProxyID: "px-dead"},
+		{ID: "p:a2", ProviderID: "p", Label: "a2", AuthKey: "k2", Enabled: true, Weight: 1, ProxyID: "px-dead"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := px.registry.Reload(st); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"p","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+	rec := httptest.NewRecorder()
+	px.ServeHTTP(rec, req, registry.EndpointChatCompletions)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("all keys sharing a dead pin must fail: got %d", rec.Code)
+	}
+	// The response body is the generic gateway error; the DIAGNOSIS lives in
+	// the journal, which names the dead pin (first key's dial failure, second
+	// key's skip). Query by ErrorsOnly only: provider_used stores "p[label]".
+	px.WaitLogs()
+	rows, err := st.QueryLogs(config.LogFilter{ErrorsOnly: true, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, row := range rows {
+		if strings.Contains(row.Error, "pinned proxy") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected the journal to name the dead pin; got %+v", rows)
 	}
 }
 
@@ -476,5 +551,78 @@ func TestProxyClientCacheAndLabel(t *testing.T) {
 	// URLs that can't be parsed for a host fall back to the entry ID.
 	if got := proxyLabel(config.ProxyEntry{ID: "px-9", URL: "not a url"}); got != "px-9" {
 		t.Fatalf("expected ID fallback, got %q", got)
+	}
+}
+
+// TestProxyTestEntry covers the dashboard Test button's backend: the probe goes
+// THROUGH the entry's real client, reports latency + the exit IP from a
+// trace-shaped body, and NEVER books passive health (a manual test must not
+// clear or create cooldowns).
+func TestProxyTestEntry(t *testing.T) {
+	// Local trace target: same key=value shape as cloudflare /cdn-cgi/trace.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ip=203.0.113.9\nhttp=h2\nts=1\n"))
+	}))
+	defer target.Close()
+
+	fwd := &http.Transport{DisableCompression: true}
+	tunnel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// http.Transport speaks plain-HTTP forward-proxying (absolute URI),
+		// not CONNECT, for http:// targets.
+		if r.URL == nil || r.URL.Host == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		out, err := fwd.RoundTrip(r)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer out.Body.Close()
+		w.WriteHeader(out.StatusCode)
+		_, _ = io.Copy(w, out.Body)
+	}))
+	defer tunnel.Close()
+
+	px := New(registry.New(), nil, 5*time.Second)
+
+	// Working entry: tunnel reached, trace parsed.
+	res := px.TestProxyEntry(config.ProxyEntry{ID: "px-1", Label: "local", URL: tunnel.URL}, target.URL, 5*time.Second)
+	if !res.OK {
+		t.Fatalf("probe through a working entry must succeed, got %+v", res)
+	}
+	if res.EgressIP != "203.0.113.9" {
+		t.Fatalf("exit IP not parsed from trace body: %+v", res)
+	}
+	if res.Status != 200 || res.LatencyMs < 0 {
+		t.Fatalf("unexpected result shape: %+v", res)
+	}
+
+	// Dead entry: dial fails, error names the failure, latency still reported.
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	res = px.TestProxyEntry(config.ProxyEntry{ID: "px-2", URL: deadURL}, target.URL, 5*time.Second)
+	if res.OK || res.Error == "" || !strings.Contains(res.Error, "dial through proxy failed") {
+		t.Fatalf("dead entry must fail with a dial error, got %+v", res)
+	}
+
+	// Unparseable URL with credentials: error must carry the parse REASON, never
+	// the raw URL (the clientFor credential discipline).
+	res = px.TestProxyEntry(config.ProxyEntry{ID: "px-3", URL: "http://user:secret@exa mple.com:8080"}, target.URL, 5*time.Second)
+	if res.OK || !strings.Contains(res.Error, "parse proxy url") {
+		t.Fatalf("bad URL must fail with a parse error, got %+v", res)
+	}
+	if strings.Contains(res.Error, "secret") || strings.Contains(res.Error, "exa mple.com") {
+		t.Fatalf("parse error leaked the raw URL: %q", res.Error)
+	}
+
+	// A failed probe must not book health: the entry stays "never tried".
+	if !px.registry.Health().IsProxyAvailable("px-2") {
+		t.Fatal("a manual test failure must not cool the entry down")
+	}
+	failures, available, _, seen := px.registry.Health().ProxyStatus("px-2")
+	if seen || failures != 0 || !available {
+		t.Fatalf("manual test booked passive health: failures=%d available=%v seen=%v", failures, available, seen)
 	}
 }

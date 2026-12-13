@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,12 +16,12 @@ import (
 )
 
 // Egress proxy pool: some upstreams rate-limit per source IP rather than per
-// key, so a pool of 10 keys behind one IP still hits one shared ceiling.
-// Providers/combos flagged ProxyRotate dial out through the shared pool
-// (internal/registry.NextProxy), advancing one proxy per upstream attempt, so
-// a retry after a 429 leaves from a different address. Everything else keeps
-// using the direct client — an extra hop is pure downside when the upstream
-// counts per key.
+// key. Each provider account (API key) may pin ONE pool entry as its fixed
+// egress via Account.ProxyID — every request dispatched with that key leaves
+// through that exact proxy, deterministically. Unpinned keys dial direct;
+// nothing rotates automatically (the old per-attempt round-robin made egress
+// unpredictable and is gone). Everything else keeps using the direct client —
+// an extra hop is pure downside when the upstream counts per key.
 
 // proxySchemes are the URL schemes http.Transport can dial through. socks5h
 // defers DNS to the proxy (the usual choice when the proxy is the only host
@@ -223,35 +225,41 @@ type egressEntry struct {
 	proxyID string // "" = direct, else the pool entry ID
 }
 
-// egressFor picks the client for one upstream attempt: the next pool proxy when
-// either the combo being served or the provider itself opts in, otherwise the
-// direct client.
+// egressForAccount picks the egress for one upstream attempt based on the
+// ACCOUNT (API key) being dispatched: a key with a proxy_id pin dials through
+// that exact pool entry, every time; an unpinned key dials direct. This
+// replaced the old provider/combo-level "rotate through the pool" toggle —
+// round-robin made egress unpredictable (whichever proxy was next in the circle
+// served, so one dead entry degraded a rotating slice of every request).
 //
-// combo may be nil (direct provider routing). A combo's toggle wins over its
-// members': turning it on there is a statement about the whole route, and a
-// provider that needs a proxy needs it however it was reached.
-func (p *Proxy) egressFor(upstream *config.Provider, combo *config.Combo) egressEntry {
-	if upstream == nil || (!upstream.ProxyRotate && (combo == nil || !combo.ProxyRotate)) {
-		return egressEntry{client: p.client}
+// usable=false means the key HAS a pin but it cannot be honored right now
+// (entry deleted/disabled/cooling/unparseable): the caller must SKIP the key
+// for this request rather than dial direct — silently substituting the
+// gateway's own IP would defeat the exact reason the pin exists (per-IP rate
+// limits, geo requirements).
+func (p *Proxy) egressForAccount(account config.Account) (entry egressEntry, usable bool) {
+	if account.ProxyID == "" {
+		return egressEntry{client: p.client}, true
 	}
-	entry, ok := p.registry.NextProxy()
-	if !ok {
-		// Opted in with nothing usable to rotate through (empty pool, fully
-		// disabled, or every entry cooling down). Falling back to a direct dial
-		// is the lesser evil (the request still gets served, just from the
-		// gateway's own IP) but it silently defeats the reason the toggle is on,
-		// so say so.
-		slog.Warn("proxy rotation enabled but no proxy is usable — dialing upstream directly",
-			"provider", upstream.ID)
-		return egressEntry{client: p.client}
+	pool, ok := p.registry.ProxyByID(account.ProxyID)
+	if !ok || !pool.Enabled || pool.URL == "" {
+		slog.Warn("account pinned proxy is not usable — skipping key",
+			"proxy", account.ProxyID, "account", account.Label,
+			"reason", map[bool]string{true: "not in pool", false: "disabled"}[!ok])
+		return egressEntry{}, false
 	}
-	client, err := p.clientFor(entry.URL)
+	if !p.registry.Health().IsProxyAvailable(pool.ID) {
+		slog.Warn("account pinned proxy is cooling down — skipping key",
+			"proxy", pool.ID, "account", account.Label)
+		return egressEntry{}, false
+	}
+	client, err := p.clientFor(pool.URL)
 	if err != nil {
-		slog.Warn("unusable proxy in pool, dialing upstream directly",
-			"provider", upstream.ID, "proxy", entry.Label, "err", err)
-		return egressEntry{client: p.client}
+		slog.Warn("account pinned proxy url is unusable — skipping key",
+			"proxy", pool.ID, "account", account.Label, "err", err)
+		return egressEntry{}, false
 	}
-	return egressEntry{client: client, label: proxyLabel(entry), proxyID: entry.ID}
+	return egressEntry{client: client, label: proxyLabel(pool), proxyID: pool.ID}, true
 }
 
 // egressForLog turns the label egressFor returned into something readable in a
@@ -261,6 +269,72 @@ func egressForLog(label string) string {
 		return "direct"
 	}
 	return label
+}
+
+// ProxyTestResult is the dashboard-facing outcome of one manual pool-entry probe.
+type ProxyTestResult struct {
+	OK        bool   `json:"ok"`
+	LatencyMs int64  `json:"latency_ms"`
+	Status    int    `json:"status,omitempty"`    // HTTP status of the probe response
+	EgressIP  string `json:"egress_ip,omitempty"` // exit IP the probe target saw
+	HTTPProto string `json:"http_proto,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// TestProxyEntry probes one pool entry the way real traffic uses it: the entry's
+// own cached client (same dial path, warm transport) GETs probeURL through the
+// proxy. Reaching ANY HTTP response proves the tunnel works; a trace-shaped
+// key=value body additionally yields the exit IP, the most useful single
+// diagnostic for "where does this entry actually leave from".
+//
+// Deliberately NOT wired into passive health: a manual test must neither clear
+// a cooldown (RecordProxySuccess) nor book one (RecordProxyFailure) — rotation
+// health reflects dispatched traffic only.
+func (p *Proxy) TestProxyEntry(entry config.ProxyEntry, probeURL string, timeout time.Duration) ProxyTestResult {
+	if strings.TrimSpace(entry.URL) == "" {
+		return ProxyTestResult{Error: "entry has no URL configured"}
+	}
+	client, err := p.clientFor(entry.URL)
+	if err != nil {
+		// clientFor already strips userinfo from parse errors — safe to surface.
+		return ProxyTestResult{Error: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return ProxyTestResult{Error: "build probe request: " + err.Error()}
+	}
+	req.Header.Set("User-Agent", "llm-gateway-proxy-test")
+	start := time.Now()
+	resp, err := client.Do(req)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		// Dial/TLS errors name the proxy host:port only (Go redacts basic-auth
+		// passwords in url.Error; the userinfo never survives into dial errors),
+		// matching the same discipline as clientFor above.
+		return ProxyTestResult{LatencyMs: latency, Error: "dial through proxy failed: " + err.Error()}
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	_, _ = io.Copy(io.Discard, resp.Body) // drain so the socket can be reused
+	res := ProxyTestResult{LatencyMs: latency, Status: resp.StatusCode, OK: resp.StatusCode == http.StatusOK}
+	for _, line := range strings.Split(string(body), "\n") {
+		k, v, found := strings.Cut(strings.TrimSpace(line), "=")
+		if !found {
+			continue
+		}
+		switch k {
+		case "ip":
+			res.EgressIP = v
+		case "http":
+			res.HTTPProto = v
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		res.Error = fmt.Sprintf("proxy answered with HTTP %d (tunnel reachable, probe target unhappy)", resp.StatusCode)
+	}
+	return res
 }
 
 // proxyLabel renders a pool entry for logs WITHOUT its credentials — the raw URL

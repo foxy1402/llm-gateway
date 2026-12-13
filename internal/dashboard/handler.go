@@ -74,6 +74,7 @@ func Mount(mux *http.ServeMux, d *Deps) {
 
 	// Multi-account + model pool management.
 	mux.Handle("POST /dashboard/api/providers/{id}/accounts", withAuth(http.HandlerFunc(api.addAccount)))
+	mux.Handle("PUT /dashboard/api/providers/{id}/accounts/{acctId}", withAuth(http.HandlerFunc(api.updateAccount)))
 	mux.Handle("DELETE /dashboard/api/providers/{id}/accounts/{acctId}", withAuth(http.HandlerFunc(api.deleteAccount)))
 	mux.Handle("PUT /dashboard/api/providers/{id}/accounts", withAuth(http.HandlerFunc(api.replaceAccounts)))
 	mux.Handle("GET /dashboard/api/providers/{id}/models", withAuth(http.HandlerFunc(api.listProviderModels)))
@@ -83,6 +84,7 @@ func Mount(mux *http.ServeMux, d *Deps) {
 	mux.Handle("POST /dashboard/api/proxies", withAuth(http.HandlerFunc(api.createProxy)))
 	mux.Handle("PUT /dashboard/api/proxies/{id}", withAuth(http.HandlerFunc(api.updateProxy)))
 	mux.Handle("DELETE /dashboard/api/proxies/{id}", withAuth(http.HandlerFunc(api.deleteProxy)))
+	mux.Handle("POST /dashboard/api/proxies/{id}/test", withAuth(http.HandlerFunc(api.testProxy)))
 
 	mux.Handle("GET /dashboard/api/combos", withAuth(http.HandlerFunc(api.listCombos)))
 	mux.Handle("POST /dashboard/api/combos", withAuth(http.HandlerFunc(api.createCombo)))
@@ -224,7 +226,6 @@ type providerPayload struct {
 	ResponsesNative bool             `json:"responses_native"`
 	Accounts        []config.Account `json:"accounts,omitempty"`
 	TokenParamMode  string           `json:"token_param_mode,omitempty"`
-	ProxyRotate     bool             `json:"proxy_rotate,omitempty"`
 }
 
 func (pp providerPayload) toConfig() config.Provider {
@@ -232,7 +233,6 @@ func (pp providerPayload) toConfig() config.Provider {
 		ID: pp.ID, Display: pp.Display, BaseURL: pp.BaseURL, AuthKey: pp.AuthKey,
 		Model: pp.Model, Weight: pp.Weight, Tags: pp.Tags, Enabled: pp.Enabled,
 		ResponsesNative: pp.ResponsesNative, TokenParamMode: pp.TokenParamMode,
-		ProxyRotate: pp.ProxyRotate,
 	}
 }
 
@@ -343,6 +343,9 @@ func (api *apiHandlers) saveProvider(p providerPayload) error {
 			ID: p.ID + ":" + shortID(), ProviderID: p.ID,
 			Label: "default", AuthKey: p.AuthKey, Enabled: true, Weight: 1,
 		}}
+	}
+	if err := api.validateAccountProxies(out); err != nil {
+		return err
 	}
 	return api.d.Store.SaveProviderWithAccounts(p.toConfig(), out)
 }
@@ -506,6 +509,27 @@ func (api *apiHandlers) deleteProxy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"status": "deleted"})
 }
 
+// proxyProbeURL is what the Test button fetches THROUGH a pool entry: a tiny,
+// auth-free, anycast endpoint whose key=value trace body includes ip= — so the
+// result shows not just "it works" but WHICH exit IP the entry leaves from.
+var proxyProbeURL = "https://www.cloudflare.com/cdn-cgi/trace"
+
+// testProxy probes one pool entry with its real client (same dial path as
+// dispatch) and reports reachability, latency, and the exit IP. Never touches
+// passive health — see proxy.Proxy.TestProxyEntry.
+func (api *apiHandlers) testProxy(w http.ResponseWriter, r *http.Request) {
+	entry := api.getProxyEntry(r.PathValue("id"))
+	if entry == nil {
+		writeErr(w, 404, "not found")
+		return
+	}
+	if api.d.Proxy == nil {
+		writeErr(w, 500, "egress stack not wired")
+		return
+	}
+	writeJSON(w, 200, api.d.Proxy.TestProxyEntry(*entry, proxyProbeURL, 10*time.Second))
+}
+
 // deleteProvider 404s on an unknown id rather than reporting a successful delete
 // of nothing. Mirrors the PUT handlers, and matters because the SPA cannot tell
 // the difference otherwise — a delete aimed at the wrong id looked like a success
@@ -664,6 +688,22 @@ func fetchModelIDs(baseURL, authKey string) ([]string, error) {
 
 // --- provider accounts & models ---
 
+// validateAccountProxies rejects an account pinning a proxy that isn't in the
+// pool. Without this a typo'd or stale proxy_id saves fine and then silently
+// skips the key at every dispatch ("pinned proxy not in pool") — a config typo
+// should fail loudly at save time instead.
+func (api *apiHandlers) validateAccountProxies(accounts []config.Account) error {
+	for _, a := range accounts {
+		if a.ProxyID == "" {
+			continue
+		}
+		if _, ok := api.d.Reg.ProxyByID(a.ProxyID); !ok {
+			return fmt.Errorf("account %q pins proxy %q which is not in the proxy pool", a.Label, a.ProxyID)
+		}
+	}
+	return nil
+}
+
 // addAccount appends one account to a provider. AuthKey is required.
 func (api *apiHandlers) addAccount(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("id")
@@ -680,8 +720,11 @@ func (api *apiHandlers) addAccount(w http.ResponseWriter, r *http.Request) {
 		Label   string `json:"label"`
 		AuthKey string `json:"auth_key"`
 		Model   string `json:"model"`
-		Enabled bool   `json:"enabled"`
+		// Pointer: omitted must default to ENABLED, not Go's zero-value false —
+		// a client that doesn't send the field used to create a dead key.
+		Enabled *bool  `json:"enabled"`
 		Weight  int    `json:"weight"`
+		ProxyID string `json:"proxy_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.AuthKey == "" {
 		writeErr(w, 400, "auth_key required")
@@ -691,10 +734,17 @@ func (api *apiHandlers) addAccount(w http.ResponseWriter, r *http.Request) {
 	if req.Weight < 1 {
 		req.Weight = 1
 	}
-	accounts = append(accounts, config.Account{
+	enabled := req.Enabled == nil || *req.Enabled
+	newAcct := config.Account{
 		ID: pid + ":" + shortID(), ProviderID: pid, Label: req.Label,
-		AuthKey: req.AuthKey, Model: req.Model, Enabled: req.Enabled, Weight: req.Weight,
-	})
+		AuthKey: req.AuthKey, Model: req.Model, Enabled: enabled, Weight: req.Weight,
+		ProxyID: req.ProxyID,
+	}
+	if err := api.validateAccountProxies([]config.Account{newAcct}); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	accounts = append(accounts, newAcct)
 	if err := api.d.Store.ReplaceAccounts(pid, accounts); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -736,12 +786,68 @@ func (api *apiHandlers) replaceAccounts(w http.ResponseWriter, r *http.Request) 
 		}
 		out = append(out, a)
 	}
+	if err := api.validateAccountProxies(out); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if err := api.d.Store.ReplaceAccounts(pid, out); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	api.reload()
 	writeJSON(w, 200, map[string]string{"status": "saved"})
+}
+
+// updateAccount flips one saved account's enabled flag and/or egress pin in one
+// click, without going through the full provider form — the quick per-key
+// Disable button. Omitted fields leave the account untouched.
+func (api *apiHandlers) updateAccount(w http.ResponseWriter, r *http.Request) {
+	pid := r.PathValue("id")
+	acctID := r.PathValue("acctId")
+	p, err := api.d.Store.GetProvider(pid)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if p == nil {
+		writeErr(w, 404, "provider not found")
+		return
+	}
+	var req struct {
+		Enabled *bool   `json:"enabled"`
+		ProxyID *string `json:"proxy_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, 400, "invalid JSON")
+		return
+	}
+	found := false
+	for i, a := range p.Accounts {
+		if a.ID != acctID {
+			continue
+		}
+		found = true
+		if req.Enabled != nil {
+			p.Accounts[i].Enabled = *req.Enabled
+		}
+		if req.ProxyID != nil {
+			p.Accounts[i].ProxyID = strings.TrimSpace(*req.ProxyID)
+		}
+	}
+	if !found {
+		writeErr(w, 404, "account not found")
+		return
+	}
+	if err := api.validateAccountProxies(p.Accounts); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := api.d.Store.ReplaceAccounts(pid, p.Accounts); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	api.reload()
+	writeJSON(w, 200, map[string]string{"status": "updated"})
 }
 
 // deleteAccount removes one account by ID.
@@ -886,7 +992,6 @@ type comboPayload struct {
 	Rotation    string               `json:"rotation"`
 	Members     []comboMemberPayload `json:"members"`
 	Enabled     bool                 `json:"enabled"`
-	ProxyRotate bool                 `json:"proxy_rotate,omitempty"`
 }
 
 func (cp comboPayload) toConfig() config.Combo {
@@ -899,7 +1004,7 @@ func (cp comboPayload) toConfig() config.Combo {
 	}
 	return config.Combo{
 		ID: cp.ID, DisplayName: cp.DisplayName, Rotation: config.RotationPolicy(cp.Rotation),
-		Members: members, Enabled: cp.Enabled, ProxyRotate: cp.ProxyRotate,
+		Members: members, Enabled: cp.Enabled,
 	}
 }
 

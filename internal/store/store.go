@@ -103,7 +103,13 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		// ExportSQL failed too, so backing up before repair was impossible.
 		// account_id must stay nullable with a NULL default: SQLite only permits
 		// ADD COLUMN with a REFERENCES clause when the default is NULL.
-		{"provider_accounts", []string{"token_param_mode TEXT NOT NULL DEFAULT ''", "model TEXT NOT NULL DEFAULT ''"}},
+		{"provider_accounts", []string{
+			"token_param_mode TEXT NOT NULL DEFAULT ''",
+			"model TEXT NOT NULL DEFAULT ''",
+			// per-key egress pin: which proxies.id this key dials through; '' = direct.
+			// Plain TEXT, no FK — same SQLite ADD COLUMN restriction as account_id above.
+			"proxy_id TEXT NOT NULL DEFAULT ''",
+		}},
 		{"combo_members", []string{
 			"token_param_mode TEXT NOT NULL DEFAULT ''",
 			"model TEXT NOT NULL DEFAULT ''",
@@ -253,14 +259,16 @@ func (s *Store) DB() *sql.DB { return s.db }
 func scanProvider(row interface{ Scan(...any) error }) (config.Provider, error) {
 	var p config.Provider
 	var tags string
-	var enabled, native, proxyRotate int
-	err := row.Scan(&p.ID, &p.Display, &p.BaseURL, &p.AuthKey, &p.Model, &p.Weight, &tags, &enabled, &native, &p.TokenParamMode, &proxyRotate)
+	var enabled, native int
+	// proxy_rotate is a deprecated, unused column kept only for old-export import
+	// compatibility (see schema.sql) — read into a discard slot, never into the struct.
+	var deprecatedProxyRotate int
+	err := row.Scan(&p.ID, &p.Display, &p.BaseURL, &p.AuthKey, &p.Model, &p.Weight, &tags, &enabled, &native, &p.TokenParamMode, &deprecatedProxyRotate)
 	if err != nil {
 		return config.Provider{}, err
 	}
 	p.Enabled = enabled != 0
 	p.ResponsesNative = native != 0
-	p.ProxyRotate = proxyRotate != 0
 	if tags != "" {
 		p.Tags = strings.Split(tags, ",")
 	} else {
@@ -342,15 +350,17 @@ func (s *Store) UpsertProvider(p config.Provider) error {
 
 func upsertProviderTx(tx *sql.Tx, p config.Provider) error {
 	tags := strings.Join(p.Tags, ",")
+	// proxy_rotate is intentionally NOT written: the column is deprecated
+	// (per-key egress pinning replaced rotation) and defaults to 0 on insert.
 	_, err := tx.Exec(`INSERT INTO providers
-		(id, display, base_url, auth_key, model, weight, tags, enabled, responses_native, token_param_mode, proxy_rotate)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, display, base_url, auth_key, model, weight, tags, enabled, responses_native, token_param_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			display=excluded.display, base_url=excluded.base_url, auth_key=excluded.auth_key,
 			model=excluded.model, weight=excluded.weight, tags=excluded.tags,
 			enabled=excluded.enabled, responses_native=excluded.responses_native,
-			token_param_mode=excluded.token_param_mode, proxy_rotate=excluded.proxy_rotate`,
-		p.ID, p.Display, p.BaseURL, p.AuthKey, p.Model, p.Weight, tags, boolToInt(p.Enabled), boolToInt(p.ResponsesNative), p.TokenParamMode, boolToInt(p.ProxyRotate))
+			token_param_mode=excluded.token_param_mode`,
+		p.ID, p.Display, p.BaseURL, p.AuthKey, p.Model, p.Weight, tags, boolToInt(p.Enabled), boolToInt(p.ResponsesNative), p.TokenParamMode)
 	return err
 }
 
@@ -380,12 +390,12 @@ func (s *Store) DeleteProvider(id string) error {
 
 // --- Provider accounts & models ---
 
-const accountCols = "id, provider_id, label, auth_key, model, enabled, position, weight, token_param_mode"
+const accountCols = "id, provider_id, label, auth_key, model, enabled, position, weight, token_param_mode, proxy_id"
 
 func scanAccount(row interface{ Scan(...any) error }) (config.Account, error) {
 	var a config.Account
 	var enabled int
-	err := row.Scan(&a.ID, &a.ProviderID, &a.Label, &a.AuthKey, &a.Model, &enabled, &a.Position, &a.Weight, &a.TokenParamMode)
+	err := row.Scan(&a.ID, &a.ProviderID, &a.Label, &a.AuthKey, &a.Model, &enabled, &a.Position, &a.Weight, &a.TokenParamMode, &a.ProxyID)
 	if err != nil {
 		return config.Account{}, err
 	}
@@ -527,13 +537,13 @@ func replaceAccountsTx(tx *sql.Tx, providerID string, accounts []config.Account)
 	}
 	for i, a := range accounts {
 		if _, err := tx.Exec(`INSERT INTO provider_accounts
-			(id, provider_id, label, auth_key, model, enabled, position, weight, token_param_mode)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(id, provider_id, label, auth_key, model, enabled, position, weight, token_param_mode, proxy_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				label = excluded.label, auth_key = excluded.auth_key, model = excluded.model,
 				enabled = excluded.enabled, position = excluded.position, weight = excluded.weight,
-				token_param_mode = excluded.token_param_mode`,
-			a.ID, providerID, a.Label, a.AuthKey, a.Model, boolToInt(a.Enabled), i, max(a.Weight, 1), a.TokenParamMode); err != nil {
+				token_param_mode = excluded.token_param_mode, proxy_id = excluded.proxy_id`,
+			a.ID, providerID, a.Label, a.AuthKey, a.Model, boolToInt(a.Enabled), i, max(a.Weight, 1), a.TokenParamMode, a.ProxyID); err != nil {
 			return fmt.Errorf("upsert account: %w", err)
 		}
 	}
@@ -573,13 +583,15 @@ func (s *Store) ListCombos() ([]config.Combo, error) {
 	out := []config.Combo{}
 	for rows.Next() {
 		var c config.Combo
-		var enabled, proxyRotate int
-		if err := rows.Scan(&c.ID, &c.DisplayName, &c.Rotation, &enabled, &proxyRotate); err != nil {
+		var enabled int
+		// proxy_rotate is deprecated and unused (per-key egress pinning replaced
+		// rotation) — read into a discard slot so the column stays out of the struct.
+		var deprecatedProxyRotate int
+		if err := rows.Scan(&c.ID, &c.DisplayName, &c.Rotation, &enabled, &deprecatedProxyRotate); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		c.Enabled = enabled != 0
-		c.ProxyRotate = proxyRotate != 0
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {
@@ -600,8 +612,10 @@ func (s *Store) ListCombos() ([]config.Combo, error) {
 func (s *Store) GetCombo(id string) (*config.Combo, error) {
 	row := s.db.QueryRow("SELECT id, display_name, rotation, enabled, proxy_rotate FROM combos WHERE id = ?", id)
 	var c config.Combo
-	var enabled, proxyRotate int
-	err := row.Scan(&c.ID, &c.DisplayName, &c.Rotation, &enabled, &proxyRotate)
+	var enabled int
+	// proxy_rotate: deprecated, unused — discard slot (see ListCombos).
+	var deprecatedProxyRotate int
+	err := row.Scan(&c.ID, &c.DisplayName, &c.Rotation, &enabled, &deprecatedProxyRotate)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -609,7 +623,6 @@ func (s *Store) GetCombo(id string) (*config.Combo, error) {
 		return nil, err
 	}
 	c.Enabled = enabled != 0
-	c.ProxyRotate = proxyRotate != 0
 	members, err := s.listComboMembers(c.ID)
 	if err != nil {
 		return nil, err
@@ -641,10 +654,12 @@ func (s *Store) UpsertCombo(c config.Combo) error {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.Exec(`INSERT INTO combos (id, display_name, rotation, enabled, proxy_rotate) VALUES (?, ?, ?, ?, ?)
+	// proxy_rotate is intentionally NOT written: the column is deprecated
+	// (per-key egress pinning replaced rotation) and defaults to 0 on insert.
+	_, err = tx.Exec(`INSERT INTO combos (id, display_name, rotation, enabled) VALUES (?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name, rotation=excluded.rotation,
-			enabled=excluded.enabled, proxy_rotate=excluded.proxy_rotate`,
-		c.ID, c.DisplayName, string(c.Rotation), boolToInt(c.Enabled), boolToInt(c.ProxyRotate))
+			enabled=excluded.enabled`,
+		c.ID, c.DisplayName, string(c.Rotation), boolToInt(c.Enabled))
 	if err != nil {
 		return fmt.Errorf("upsert combo: %w", err)
 	}
@@ -701,9 +716,23 @@ func (s *Store) UpsertProxy(p config.ProxyEntry) error {
 	return err
 }
 
+// DeleteProxy removes a pool entry AND clears any account pins pointing at it.
+// provider_accounts.proxy_id carries no FK (a NOT-NULL default column can't be
+// added with one), so without this a deleted proxy would leave keys pinned to a
+// ghost entry — every such key would be skipped at dispatch forever.
 func (s *Store) DeleteProxy(id string) error {
-	_, err := s.db.Exec("DELETE FROM proxies WHERE id = ?", id)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM proxies WHERE id = ?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE provider_accounts SET proxy_id = '' WHERE proxy_id = ?", id); err != nil {
+		return fmt.Errorf("clear account pins for proxy %q: %w", id, err)
+	}
+	return tx.Commit()
 }
 
 // --- Request log ---

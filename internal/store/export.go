@@ -55,12 +55,15 @@ func (s *Store) ExportSQL() (string, error) {
 	b.WriteString("DELETE FROM settings;\n\n")
 
 	if len(provs) > 0 {
-		b.WriteString("INSERT INTO providers (id, display, base_url, auth_key, model, weight, tags, enabled, responses_native, token_param_mode, proxy_rotate) VALUES\n")
+		// proxy_rotate is deprecated and no longer exported (per-key egress pinning
+		// replaced rotation); importing an OLD dump that still carries the column
+		// works because the column itself is kept in the schema.
+		b.WriteString("INSERT INTO providers (id, display, base_url, auth_key, model, weight, tags, enabled, responses_native, token_param_mode) VALUES\n")
 		for i, p := range provs {
 			tags := strings.Join(p.Tags, ",")
-			fmt.Fprintf(&b, "  (%s, %s, %s, %s, %s, %d, %s, %d, %d, %s, %d)",
+			fmt.Fprintf(&b, "  (%s, %s, %s, %s, %s, %d, %s, %d, %d, %s)",
 				q(p.ID), q(p.Display), q(p.BaseURL), q(p.AuthKey), q(p.Model),
-				p.Weight, q(tags), boolToInt(p.Enabled), boolToInt(p.ResponsesNative), q(p.TokenParamMode), boolToInt(p.ProxyRotate))
+				p.Weight, q(tags), boolToInt(p.Enabled), boolToInt(p.ResponsesNative), q(p.TokenParamMode))
 			if i == len(provs)-1 {
 				b.WriteString(";\n\n")
 			} else {
@@ -73,14 +76,17 @@ func (s *Store) ExportSQL() (string, error) {
 		for _, p := range provs {
 			for pos, a := range p.Accounts {
 				if first {
-					b.WriteString("INSERT INTO provider_accounts (id, provider_id, label, auth_key, model, enabled, position, weight, token_param_mode) VALUES\n")
+					// proxy_id MUST stay in this list: omitting a column here silently
+					// resets it to '' on every restore (token_param_mode was once lost
+					// exactly this way — see export_test.go).
+					b.WriteString("INSERT INTO provider_accounts (id, provider_id, label, auth_key, model, enabled, position, weight, token_param_mode, proxy_id) VALUES\n")
 					first = false
 				} else {
 					b.WriteString(",\n")
 				}
-				fmt.Fprintf(&b, "  (%s, %s, %s, %s, %s, %d, %d, %d, %s)",
+				fmt.Fprintf(&b, "  (%s, %s, %s, %s, %s, %d, %d, %d, %s, %s)",
 					q(a.ID), q(p.ID), q(a.Label), q(a.AuthKey), q(a.Model),
-					boolToInt(a.Enabled), pos, max(a.Weight, 1), q(a.TokenParamMode))
+					boolToInt(a.Enabled), pos, max(a.Weight, 1), q(a.TokenParamMode), q(a.ProxyID))
 			}
 		}
 		if !first {
@@ -117,9 +123,10 @@ func (s *Store) ExportSQL() (string, error) {
 		}
 	}
 	if len(combos) > 0 {
-		b.WriteString("INSERT INTO combos (id, display_name, rotation, enabled, proxy_rotate) VALUES\n")
+		// proxy_rotate is deprecated and no longer exported (see providers above).
+		b.WriteString("INSERT INTO combos (id, display_name, rotation, enabled) VALUES\n")
 		for i, c := range combos {
-			fmt.Fprintf(&b, "  (%s, %s, %s, %d, %d)", q(c.ID), q(c.DisplayName), q(string(c.Rotation)), boolToInt(c.Enabled), boolToInt(c.ProxyRotate))
+			fmt.Fprintf(&b, "  (%s, %s, %s, %d)", q(c.ID), q(c.DisplayName), q(string(c.Rotation)), boolToInt(c.Enabled))
 			if i == len(combos)-1 {
 				b.WriteString(";\n\n")
 			} else {

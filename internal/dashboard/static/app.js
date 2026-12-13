@@ -282,12 +282,17 @@ function testResultMessage(res) {
   return 'OK — status ' + res.status + via + ' in ' + res.latency_ms + 'ms';
 }
 
-function showProviderForm(id) {
-  const p = id ? state.providers.find(x => x.id === id) : { id: '', display: '', base_url: '', auth_key: '', model: '', weight: 1, tags: [], enabled: true, responses_native: false, accounts: [], token_param_mode: '', proxy_rotate: false };
+async function showProviderForm(id) {
+  // The per-key egress dropdown needs the proxy pool; the Providers page never
+  // loads it, so fetch fresh on every form open (also refreshes state.proxies
+  // for the pools page). An unreachable API falls back to an empty pool —
+  // rows still render, defaults to direct, and the server validates pins.
+  try { state.proxies = await api.get('/proxies'); } catch (_) { state.proxies = state.proxies || []; }
+  const p = id ? state.providers.find(x => x.id === id) : { id: '', display: '', base_url: '', auth_key: '', model: '', weight: 1, tags: [], enabled: true, responses_native: false, accounts: [], token_param_mode: '' };
   const accounts = (p.accounts && p.accounts.length ? p.accounts : [{ label: 'default', auth_key: p.auth_key || '', weight: 1, enabled: true }]);
   $('#providerForm').innerHTML = `
     <div class="card"><h2>${id ? 'Edit' : 'Add'} provider</h2>
-    <form onsubmit="return saveProvider(event, ${jsq(id || '')})">
+    <form data-pid="${esc(id || '')}" onsubmit="return saveProvider(event, ${jsq(id || '')})">
       <div class="row">
         <div><label>ID *</label><input name="id" value="${esc(p.id)}" ${id ? 'readonly' : 'required'}></div>
         <div><label>Display name</label><input name="display" value="${esc(p.display)}"></div>
@@ -315,7 +320,8 @@ function showProviderForm(id) {
       </div>
       <div>
         <label>Accounts (API keys) — rotation spreads requests across them; one burned key keeps the pool alive.
-        Set a model on an account to pin that key to one upstream model (e.g. key1 → kimi, key2 → qwen on the same gateway); empty = provider/member model.</label>
+        Set a model on an account to pin that key to one upstream model (e.g. key1 → kimi, key2 → qwen on the same gateway); empty = provider/member model.
+        Set a proxy on an account to lock that key's egress to one pool entry — requests leave through it every time; empty = direct dial.</label>
         <div id="accountList"></div>
         <datalist id="acctModelPool"></datalist>
         <button type="button" class="btn sm ghost" id="addAccountBtn">+ Add account</button>
@@ -326,7 +332,6 @@ function showProviderForm(id) {
       <div class="row">
         <label class="pill"><input type="checkbox" name="enabled" ${p.enabled ? 'checked' : ''} style="width:auto"> Enabled</label>
         <label class="pill"><input type="checkbox" name="responses_native" ${p.responses_native ? 'checked' : ''} style="width:auto"> Supports /v1/responses natively</label>
-        <label class="pill" title="Route this provider's upstream calls through the proxy pool, advancing one proxy per attempt. Off by default — only needed when the upstream rate-limits per source IP rather than per key."><input type="checkbox" name="proxy_rotate" ${p.proxy_rotate ? 'checked' : ''} style="width:auto"> Rotate egress proxy</label>
       </div>
       <div class="form-actions"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button" onclick="cancelProviderForm()">Cancel</button></div>
     </form></div>`;
@@ -344,26 +349,75 @@ function fillAcctModelPool(models) {
   if (dl) dl.innerHTML = (models || []).map(m => `<option value="${esc(m)}"></option>`).join('');
 }
 
-// addAccountRow appends one editable account row (label + key + model + weight + remove).
+// addAccountRow appends one editable account row
+// (label + key + model + egress proxy + token mode + weight + on/off + remove).
 function addAccountRow(a) {
   const wrap = $('#accountList');
   const row = document.createElement('div');
   row.className = 'acct-row';
   row.dataset.id = a.id || ''; // keep the ID so saves preserve keys (and combo pins)
-  row.dataset.enabled = a.enabled === false ? 'false' : 'true';
-  row.style.cssText = 'display:flex;gap:6px;align-items:center;margin:4px 0';
+  const enabled = a.enabled !== false;
+  row.dataset.enabled = enabled ? 'true' : 'false';
+  row.style.cssText = 'display:flex;gap:6px;align-items:center;margin:4px 0' + (enabled ? '' : ';opacity:0.55');
   row.innerHTML = `
     <input name="acct_label" value="${esc(a.label || '')}" placeholder="label" style="width:110px">
     <input name="acct_key" type="password" value="${esc(a.auth_key || '')}" placeholder="API key *" autocomplete="new-password" style="flex:1" required>
-    <input name="acct_model" list="acctModelPool" value="${esc(a.model || '')}" placeholder="model (optional pin)" style="width:200px" title="Pin this key to one upstream model; empty = provider/member default">
+    <input name="acct_model" list="acctModelPool" value="${esc(a.model || '')}" placeholder="model (optional pin)" style="width:170px" title="Pin this key to one upstream model; empty = provider/member default">
+    <select name="acct_proxy" style="width:150px" title="Lock this key's egress to one proxy from the pool — every request with this key leaves through it. Direct = the gateway dials out from its own address.">
+      ${acctProxyOptions(a.proxy_id || '')}
+    </select>
     <select name="acct_token_param_mode" style="width:150px" title="Override the provider's max_tokens field setting for this key only; empty = inherit">
       <option value="" ${!a.token_param_mode ? 'selected' : ''}>max_tokens: inherit</option>
       <option value="max_tokens" ${a.token_param_mode === 'max_tokens' ? 'selected' : ''}>force max_tokens</option>
       <option value="max_completion_tokens" ${a.token_param_mode === 'max_completion_tokens' ? 'selected' : ''}>force max_completion_tokens</option>
     </select>
-    <input name="acct_weight" type="number" min="1" value="${a.weight || 1}" title="weight" style="width:64px">
+    <input name="acct_weight" type="number" min="1" value="${a.weight || 1}" title="weight" style="width:56px">
+    <button type="button" class="btn sm ${enabled ? '' : 'ghost'}" onclick="toggleAcctRow(this)" title="Disable excludes this key from rotation (applies immediately for saved keys); On puts it back">${enabled ? 'On' : 'Off'}</button>
     <button type="button" class="btn sm danger" onclick="this.closest('.acct-row').remove()">×</button>`;
   wrap.appendChild(row);
+}
+
+// acctProxyOptions renders the per-key egress <select> contents: direct plus
+// every pool entry by label. Disabled entries stay selectable but are marked —
+// a key pinned to one is skipped at dispatch until the entry is re-enabled.
+function acctProxyOptions(selected) {
+  const pool = state.proxies || [];
+  let html = `<option value="" ${!selected ? 'selected' : ''}>egress: direct</option>`;
+  for (const px of pool) {
+    html += `<option value="${esc(px.id)}" ${px.id === selected ? 'selected' : ''}>${esc(px.label || px.id)}${px.enabled ? '' : ' (disabled)'}</option>`;
+  }
+  return html;
+}
+
+// toggleAcctRow is the per-key enable/disable quick button. A SAVED key (row
+// carries its id and the form edits an existing provider) flips IMMEDIATELY via
+// the single-account endpoint — cancelling the form will not undo it. A
+// not-yet-saved row (new provider, or freshly "+ Add account"-ed) just flips
+// the row state, which lands when the form is saved.
+async function toggleAcctRow(btn) {
+  const row = btn.closest('.acct-row');
+  const next = row.dataset.enabled === 'false';
+  const form = $('#providerForm form');
+  const pid = form ? form.dataset.pid : '';
+  if (!pid || !row.dataset.id) {
+    paintAcctRowState(row, btn, next);
+    return;
+  }
+  try {
+    await api.put('/providers/' + encodeURIComponent(pid) + '/accounts/' + encodeURIComponent(row.dataset.id), { enabled: next });
+    paintAcctRowState(row, btn, next);
+    // Mirror into local state so a later Save of this form round-trips the value.
+    const prov = (state.providers || []).find(x => x.id === pid);
+    const acct = prov && (prov.accounts || []).find(x => x.id === row.dataset.id);
+    if (acct) acct.enabled = next;
+  } catch (e) { alert('Toggle failed: ' + e.message); }
+}
+
+function paintAcctRowState(row, btn, on) {
+  row.dataset.enabled = on ? 'true' : 'false';
+  row.style.opacity = on ? '' : '0.55';
+  btn.textContent = on ? 'On' : 'Off';
+  btn.className = 'btn sm ' + (on ? '' : 'ghost');
 }
 
 // collectAccounts reads the account rows from the provider form into a payload
@@ -378,6 +432,7 @@ function collectAccounts(form) {
       label: row.querySelector('[name=acct_label]').value.trim() || 'acct-' + (i + 1),
       auth_key: key,
       model: row.querySelector('[name=acct_model]').value.trim() || '',
+      proxy_id: row.querySelector('[name=acct_proxy]').value || '',
       token_param_mode: row.querySelector('[name=acct_token_param_mode]').value || '',
       weight: parseInt(row.querySelector('[name=acct_weight]').value) || 1,
       // Preserve the account's saved enabled state — hardcoding true silently
@@ -455,7 +510,6 @@ async function saveProvider(e, id) {
     tags: (f.get('tags') || '').split(',').map(s => s.trim()).filter(Boolean),
     enabled: f.get('enabled') === 'on', responses_native: f.get('responses_native') === 'on',
     token_param_mode: f.get('token_param_mode') || '',
-    proxy_rotate: f.get('proxy_rotate') === 'on',
     accounts: accounts,
   };
   try {
@@ -505,7 +559,7 @@ function comboTable() {
 async function toggleCombo(id) {
   const c = state.combos.find(x => x.id === id);
   if (!c) return;
-  const next = { ...c, enabled: !c.enabled, proxy_rotate: !!c.proxy_rotate };
+  const next = { ...c, enabled: !c.enabled };
   try {
     await api.put('/combos/' + encodeURIComponent(id), next);
     state.combos = await api.get('/combos');
@@ -557,7 +611,7 @@ function accountShortLabel(providerID, accountID) {
 }
 
 function showComboForm(id) {
-  const c = id ? state.combos.find(x => x.id === id) : { id: '', display_name: '', rotation: 'round-robin', members: [], enabled: true, proxy_rotate: false };
+  const c = id ? state.combos.find(x => x.id === id) : { id: '', display_name: '', rotation: 'round-robin', members: [], enabled: true };
   const avail = state.providers;
   $('#comboForm').innerHTML = `
     <div class="card"><h2>${id ? 'Edit' : 'Add'} combo</h2>
@@ -578,7 +632,6 @@ function showComboForm(id) {
       </div>
       <div class="row">
         <label class="pill"><input type="checkbox" name="enabled" ${c.enabled ? 'checked' : ''} style="width:auto"> Enabled</label>
-        <label class="pill" title="Route every attempt this combo makes through the proxy pool, whatever the member provider's own setting is. Off by default — only needed when the upstream rate-limits per source IP rather than per key."><input type="checkbox" name="proxy_rotate" ${c.proxy_rotate ? 'checked' : ''} style="width:auto"> Rotate egress proxy</label>
       </div>
       <div class="form-actions"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button" onclick="cancelComboForm()">Cancel</button></div>
     </form></div>`;
@@ -662,7 +715,6 @@ async function saveCombo(e, id) {
   const payload = {
     id: f.get('id'), display_name: f.get('display_name'), rotation: f.get('rotation'),
     members, enabled: f.get('enabled') === 'on',
-    proxy_rotate: f.get('proxy_rotate') === 'on',
   };
   try {
     if (id) await api.put('/combos/' + encodeURIComponent(id), payload);
@@ -684,7 +736,7 @@ async function renderProxies() {
     if (seq !== state.renderSeq) return;
     app.innerHTML = `
       <h1>Egress proxies</h1>
-      <div class="sub">Shared rotation pool for upstreams that rate-limit per source IP. Providers and combos opt in with their "Rotate egress proxy" toggle — everything else dials out directly.</div>
+      <div class="sub">Shared egress pool for upstreams that rate-limit per source IP. Each API key in a provider pins ONE entry via the per-key dropdown in the provider editor — every request with that key leaves through it. Unpinned keys dial out directly.</div>
       <div class="toolbar"><div class="grow"></div><button class="btn" onclick="showProxyForm()">+ Add proxy</button></div>
       <div id="proxyForm"></div>
       <div class="card"><div id="proxyTable">${proxyTable()}</div></div>`;
@@ -694,16 +746,43 @@ async function renderProxies() {
 function proxyTable() {
   const ps = state.proxies || [];
   if (!ps.length) return '<div class="empty">No proxies configured — providers dial out directly.</div>';
-  return `<table><thead><tr><th>Label</th><th>URL</th><th>Status</th><th>Enabled</th><th></th></tr></thead><tbody>` +
+  return `<table><thead><tr><th>Label</th><th>URL</th><th>Status</th><th>Enabled</th><th>Test</th><th></th></tr></thead><tbody>` +
     ps.map(p => `<tr>
       <td>${esc(p.label || '(no label)')}</td>
       <td class="mono small">${esc(maskProxyURL(p.url))}</td>
       <td>${proxyStatusBadge(p)}</td>
       <td><button class="btn sm ${p.enabled ? '' : 'ghost'}" onclick="toggleProxy(${jsq(p.id)})">${p.enabled ? 'On' : 'Off'}</button></td>
+      <td style="white-space:nowrap">
+        <button class="btn sm" onclick="testProxy(${jsq(p.id)}, this)">Test</button>
+        <div class="small muted" style="max-width:230px;overflow:hidden;text-overflow:ellipsis"></div>
+      </td>
       <td style="white-space:nowrap;text-align:right">
         <button class="btn sm ghost" onclick="showProxyForm(${jsq(p.id)})">Edit</button>
         <button class="btn sm danger" onclick="deleteProxy(${jsq(p.id)})">Del</button>
       </td></tr>`).join('') + `</tbody></table>`;
+}
+
+// testProxy probes one pool entry through its real client (the same dial path
+// dispatch uses) and shows the outcome inline on its row: latency in ms plus
+// the exit IP the probe target saw. Independent of the passive Alive/Dead
+// badge, which only reflects actual dispatched traffic — this answers "would
+// the gateway work through this entry right now".
+async function testProxy(id, btn) {
+  const out = btn ? btn.nextElementSibling : null;
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  if (out) out.textContent = 'probing…';
+  try {
+    const r = await api.post('/proxies/' + encodeURIComponent(id) + '/test');
+    const msg = r.ok
+      ? '✓ ' + r.latency_ms + ' ms' + (r.egress_ip ? ' · exit ' + r.egress_ip : '')
+      : '✗ ' + (r.error || ('HTTP ' + r.status));
+    if (out) { out.textContent = msg; out.title = msg; }
+    if (!r.ok) alert('Proxy test failed: ' + (r.error || ('HTTP ' + r.status)));
+  } catch (e) {
+    if (out) out.textContent = '✗ ' + e.message;
+    alert('Proxy test error: ' + e.message);
+  } finally { if (btn) { btn.disabled = false; btn.textContent = label; } }
 }
 
 // proxyStatusBadge renders passive liveness for one pool entry: alive (a
@@ -787,7 +866,7 @@ async function toggleProxy(id) {
 }
 
 async function deleteProxy(id) {
-  if (!confirm('Delete proxy "' + id + '"? Providers/combos using the pool keep working — they fall back to direct dial.')) return;
+  if (!confirm('Delete proxy "' + id + '"? Keys pinned to it revert to direct dial.')) return;
   try {
     await api.del('/proxies/' + encodeURIComponent(id));
   } catch (e) { alert('Delete failed: ' + e.message); return; }

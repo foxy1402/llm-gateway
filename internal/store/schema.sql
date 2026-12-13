@@ -16,13 +16,16 @@ CREATE TABLE IF NOT EXISTS providers (
     -- '' (auto, default) | 'max_tokens' | 'max_completion_tokens' — manual pin
     -- for the max_tokens/max_completion_tokens smart mode (see internal/proxy/token_param.go).
     token_param_mode TEXT NOT NULL DEFAULT '',
-    -- 1 = send this provider's upstream calls through the rotating proxy pool.
+    -- DEPRECATED, unused: per-key egress pinning (provider_accounts.proxy_id)
+    -- replaced provider/combo-level proxy rotation. The column is kept only so
+    -- exports taken before the removal still import.
     proxy_rotate     INTEGER NOT NULL DEFAULT 0,
     created_at       INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
--- proxies: the shared egress pool. Rotation is global (one pool, advanced once
--- per upstream attempt); providers/combos only opt in or out via proxy_rotate.
+-- proxies: the shared egress pool. Entries are not rotated automatically —
+-- each provider_accounts row may pin ONE entry via proxy_id; unpinned keys
+-- dial direct (see internal/proxy/egress.go).
 CREATE TABLE IF NOT EXISTS proxies (
     id         TEXT PRIMARY KEY,
     label      TEXT NOT NULL DEFAULT '',
@@ -42,6 +45,10 @@ CREATE TABLE IF NOT EXISTS provider_accounts (
     position         INTEGER NOT NULL DEFAULT 0,
     weight           INTEGER NOT NULL DEFAULT 1,
     token_param_mode TEXT NOT NULL DEFAULT '', -- overrides the provider's setting; '' = inherit
+    -- pins this key's egress to one proxies.id; '' = direct dial, no proxy.
+    -- Plain TEXT (no FK): SQLite only allows ADD COLUMN with a REFERENCES
+    -- clause when the default is NULL, and '' must mean "direct".
+    proxy_id         TEXT NOT NULL DEFAULT '',
     created_at       INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
@@ -57,7 +64,8 @@ CREATE TABLE IF NOT EXISTS combos (
     display_name TEXT NOT NULL,
     rotation     TEXT NOT NULL DEFAULT 'round-robin',
     enabled      INTEGER NOT NULL DEFAULT 1,
-    proxy_rotate INTEGER NOT NULL DEFAULT 0, -- route this combo's attempts through the proxy pool
+    -- DEPRECATED, unused: replaced by per-key egress pinning (see providers.proxy_rotate).
+    proxy_rotate INTEGER NOT NULL DEFAULT 0,
     created_at   INTEGER NOT NULL DEFAULT (unixepoch())
 );
 

@@ -43,9 +43,9 @@ type Registry struct {
 	mu        sync.RWMutex
 	providers map[string]*config.Provider
 	combos    map[string]*config.Combo
-	// proxies is the full egress pool in rotation order (enabled and disabled;
-	// NextProxy filters). One shared pool, not per-provider: providers/combos
-	// only choose whether to use it (config.Provider.ProxyRotate).
+	// proxies is the full egress pool (enabled and disabled; ProxyByID /
+	// ListAllProxies expose it). Accounts pin ONE entry each via Account.ProxyID;
+	// unpinned keys dial direct.
 	proxies []config.ProxyEntry
 
 	health *HealthTracker
@@ -53,7 +53,6 @@ type Registry struct {
 	// rotation state
 	rrCounters map[string]*atomic.Int64
 	acctRR     map[string]*atomic.Int64 // per-provider account round-robin pointers
-	proxyRR    atomic.Int64             // global proxy pool pointer, one step per upstream attempt
 	wrrState   map[string][]wrrEntry
 	wrrMu      sync.Mutex
 }
@@ -279,42 +278,24 @@ func (r *Registry) ListAllCombos() []*config.Combo {
 	return out
 }
 
-// ListAllProxies returns the whole egress pool in rotation order (for the dashboard).
+// ListAllProxies returns the whole egress pool (for the dashboard).
 func (r *Registry) ListAllProxies() []config.ProxyEntry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return append([]config.ProxyEntry(nil), r.proxies...)
 }
 
-// NextProxy advances the shared pool pointer and returns the next enabled proxy.
-// One call per upstream attempt is the contract: a retry after a 429 lands on a
-// different egress IP, which is the whole point of the pool. Entries in passive
-// cooldown (a recent transport-level dial failure through them) are skipped but
-// still advance the pointer, so slot order stays stable across requests.
-// ok=false means the pool is empty (or fully disabled / all cooling down) and
-// the caller must dial out directly — silently dropping the request instead
-// would turn a config gap into an outage.
-func (r *Registry) NextProxy() (config.ProxyEntry, bool) {
+// ProxyByID resolves one pool entry by ID — the per-account egress pin lookup
+// (Account.ProxyID). ok=false means the ID matches nothing in the pool: the
+// entry was deleted, or the pin came from an import whose proxies never made it
+// over. Callers must treat that as "this key has no usable egress" — never as
+// "dial direct", which would silently defeat the pin.
+func (r *Registry) ProxyByID(id string) (config.ProxyEntry, bool) {
 	r.mu.RLock()
-	enabled := make([]config.ProxyEntry, 0, len(r.proxies))
+	defer r.mu.RUnlock()
 	for _, p := range r.proxies {
-		if p.Enabled && p.URL != "" {
-			enabled = append(enabled, p)
-		}
-	}
-	r.mu.RUnlock()
-	if len(enabled) == 0 {
-		return config.ProxyEntry{}, false
-	}
-	// Bounded scan: at most one full lap. Skips rotate the pointer just like
-	// hits do (each attempt consumes one rotation slot), but MUST NOT spin
-	// past len(enabled) picks, or a fully-cooling pool would loop forever
-	// instead of falling back to direct dial.
-	for range enabled {
-		n := int(r.proxyRR.Add(1) - 1)
-		cand := enabled[n%len(enabled)]
-		if r.health.IsProxyAvailable(cand.ID) {
-			return cand, true
+		if p.ID == id {
+			return p, true
 		}
 	}
 	return config.ProxyEntry{}, false
