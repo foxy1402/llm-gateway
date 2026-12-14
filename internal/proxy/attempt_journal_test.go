@@ -45,7 +45,11 @@ func TestExhaustionLogCarriesAttemptJournal(t *testing.T) {
 	}
 	found := false
 	for _, row := range rows {
-		if strings.Contains(row.Error, "all accounts exhausted, last status 429; attempts: solo: upstream returned 429") {
+		// The journal now lives in the dedicated Attempts field (not folded into
+		// Error, where it made error-filtered dashboards show served/failed rows
+		// as if the journal text itself were the failure).
+		if row.Error == "all accounts exhausted, last status 429" &&
+			strings.Contains(row.Attempts, "solo: upstream returned 429") {
 			found = true
 		}
 	}
@@ -88,9 +92,10 @@ func TestAllFailed502LogCarriesAttemptJournal(t *testing.T) {
 	}
 	found := false
 	for _, row := range rows {
-		if row.Status == http.StatusBadGateway && strings.Contains(row.Error, "all upstreams failed:") &&
-			strings.Contains(row.Error, "a: transport error via direct:") &&
-			strings.Contains(row.Error, "b: transport error via direct:") {
+		// The per-attempt detail moved from Error into the Attempts field.
+		if row.Status == http.StatusBadGateway && row.Error == "all upstreams failed" &&
+			strings.Contains(row.Attempts, "a: transport error via direct:") &&
+			strings.Contains(row.Attempts, "b: transport error via direct:") {
 			found = true
 		}
 	}
@@ -137,8 +142,8 @@ func TestCooldownStormLogNamesCoolingMembers(t *testing.T) {
 	}
 	found := false
 	for _, row := range rows {
-		if row.Status == http.StatusBadGateway &&
-			strings.Contains(row.Error, "all upstreams failed: no eligible member (2 cooling down (a, b))") {
+		if row.Status == http.StatusBadGateway && row.Error == "all upstreams failed" &&
+			strings.Contains(row.Attempts, "no eligible member (2 cooling down (a, b))") {
 			found = true
 		}
 	}

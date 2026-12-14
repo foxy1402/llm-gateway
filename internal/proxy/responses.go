@@ -92,18 +92,38 @@ func ResponsesToChatRequest(body []byte, upstreamModel string) ([]byte, error) {
 					if id == "" {
 						id = fc.ID
 					}
-					messages = append(messages, chatMessage{
-						Role:    "assistant",
-						Content: nil,
-						ToolCalls: []map[string]any{{
-							"id":   id,
-							"type": "function",
-							"function": map[string]any{
-								"name":      fc.Name,
-								"arguments": fc.Arguments,
-							},
-						}},
-					})
+					call := map[string]any{
+						"id":   id,
+						"type": "function",
+						"function": map[string]any{
+							"name":      fc.Name,
+							"arguments": fc.Arguments,
+						},
+					}
+					// Parallel function_call items are ONE assistant turn: merge
+					// consecutive calls into a single assistant message instead of
+					// one message per call. Strict chat upstreams require every tool
+					// output to follow the assistant message carrying its
+					// tool_call_id — with one message per call, each tool output was
+					// orphaned relative to the message that carried its id, and the
+					// whole translation drew a 400. Only a previous message that is
+					// PURE tool_calls merges (Content stays nil); anything else
+					// starts a new assistant turn.
+					merged := false
+					if n := len(messages); n > 0 && messages[n-1].Role == "assistant" &&
+						messages[n-1].Content == nil && messages[n-1].ToolCalls != nil {
+						if tcs, isList := messages[n-1].ToolCalls.([]map[string]any); isList {
+							messages[n-1].ToolCalls = append(tcs, call)
+							merged = true
+						}
+					}
+					if !merged {
+						messages = append(messages, chatMessage{
+							Role:      "assistant",
+							Content:   nil,
+							ToolCalls: []map[string]any{call},
+						})
+					}
 					if id != "" && fc.Name != "" {
 						callNames[id] = fc.Name
 					}
@@ -201,6 +221,14 @@ func ResponsesToChatRequest(body []byte, upstreamModel string) ([]byte, error) {
 		var b bool
 		if json.Unmarshal(v, &b) == nil {
 			out["stream"] = b
+			if b {
+				// Translated streams must actually receive a usage frame: the
+				// Responses API always reports token counts, but a chat upstream
+				// only emits the terminal usage chunk when include_usage asks for
+				// it — without this every translated stream finished with no usage
+				// and logged zero tokens.
+				out["stream_options"] = map[string]any{"include_usage": true}
+			}
 		}
 	}
 	// Tools need shape conversion, not passthrough: a verbatim forward of
@@ -221,6 +249,49 @@ func ResponsesToChatRequest(body []byte, upstreamModel string) ([]byte, error) {
 	} {
 		if v, ok := in[key]; ok {
 			out[key] = json.RawMessage(v)
+		}
+	}
+	// The "text" block carries Responses-only output controls. Its format is
+	// the structured-output request and maps to chat's response_format; its
+	// verbosity has no chat-completions equivalent at all, so warn rather than
+	// let the setting vanish silently. response_format is derived from
+	// text.format ONLY when the client didn't already pass one — a hybrid
+	// client that sends response_format explicitly knows what it is doing.
+	if raw, ok := in["text"]; ok {
+		var text struct {
+			Format    map[string]json.RawMessage `json:"format"`
+			Verbosity string                     `json:"verbosity"`
+		}
+		if json.Unmarshal(raw, &text) == nil {
+			if text.Verbosity != "" {
+				slog.Warn("responses->chat translation drops text.verbosity (no chat-completions equivalent)")
+			}
+			_, hasRF := out["response_format"]
+			if !hasRF && text.Format != nil {
+				typ := ""
+				if t, ok := text.Format["type"]; ok {
+					_ = json.Unmarshal(t, &typ)
+				}
+				switch typ {
+				case "json_schema":
+					// Carry every sub-key (name, schema, strict, and any vendor
+					// extras) rather than enumerating: strict structured output
+					// breaks if even one is lost in translation.
+					js := make(map[string]json.RawMessage, len(text.Format))
+					for k, v := range text.Format {
+						if k != "type" {
+							js[k] = v
+						}
+					}
+					out["response_format"] = map[string]any{"type": "json_schema", "json_schema": js}
+				case "json_object":
+					out["response_format"] = map[string]any{"type": "json_object"}
+				default:
+					if typ != "" {
+						slog.Warn("responses->chat translation drops text.format with no chat-completions equivalent", "type", typ)
+					}
+				}
+			}
 		}
 	}
 	// tool_choice needs shape conversion, not passthrough: Responses'

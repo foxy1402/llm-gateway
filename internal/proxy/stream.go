@@ -94,7 +94,14 @@ func isDoneSentinel(payload []byte) bool {
 // returned error wraps the context error so the caller can distinguish "client
 // left" (no penalty) from "upstream died" (account failure). A nil ctx is
 // treated as context.Background (never canceled).
-func (p *Proxy) streamResponse(w http.ResponseWriter, upstream *http.Response, format StreamFormat, translate bool, ctx context.Context) (*int, *int, *int, error) {
+//
+// usageResponses tells absorbUsage which usage block shape the UPSTREAM chunks
+// carry: prompt_tokens/completion_tokens (chat) or input_tokens/output_tokens
+// (responses). The upstream's shape is independent of what we emit — the
+// translate path receives chat chunks while sending responses events, and the
+// native /v1/responses passthrough receives responses chunks while forwarding
+// them verbatim — so the extractor can't be inferred from format/translate.
+func (p *Proxy) streamResponse(w http.ResponseWriter, upstream *http.Response, format StreamFormat, translate bool, usageResponses bool, ctx context.Context) (*int, *int, *int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -206,6 +213,13 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, upstream *http.Response, f
 	toolOrder := []int{}
 	toolBuf := map[int]*bufferedToolCall{}
 
+	// Translated-stream accumulators for the terminal response.completed: the
+	// assistant's own answer (text/refusal deltas arrive fragmented, but the
+	// terminal event's output array needs them whole) and the last finish_reason
+	// (which decides the terminal status: length/content_filter → incomplete).
+	var accText, accRefusal string
+	var lastFinishReason string
+
 	// flush writes whatever has accumulated to the client. A failed write means the
 	// client is gone: previously the error was discarded, so the gateway drained the
 	// entire upstream generation (paying for every token) and reported success.
@@ -231,7 +245,31 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, upstream *http.Response, f
 			return
 		}
 		writeFunctionCallEvents(&out, toolOrder, toolBuf)
-		completed := buildResponseCompleted(respModel, lastUsage, &lastUsageDetails, sawUsage, functionCallOutputItems(toolOrder, toolBuf))
+		// response.completed must carry the assistant's message output, not just
+		// the tool calls: agent frameworks that replay the terminal event's output
+		// (instead of the delta stream) saw an empty response for every plain-text
+		// answer. The message item precedes the function_call items, preserving
+		// output order; its status mirrors the response's own terminal status.
+		items := functionCallOutputItems(toolOrder, toolBuf)
+		if accText != "" || accRefusal != "" {
+			status, _ := completionStatus(lastFinishReason)
+			content := make([]any, 0, 2)
+			if accText != "" {
+				content = append(content, map[string]any{"type": "output_text", "text": accText})
+			}
+			if accRefusal != "" {
+				content = append(content, map[string]any{"type": "refusal", "refusal": accRefusal})
+			}
+			msg := map[string]any{
+				"id":      "msg_" + randomID(),
+				"type":    "message",
+				"status":  status,
+				"role":    "assistant",
+				"content": content,
+			}
+			items = append([]any{msg}, items...)
+		}
+		completed := buildResponseCompleted(respModel, lastUsage, &lastUsageDetails, sawUsage, items, lastFinishReason)
 		out.WriteString("event: response.completed\n")
 		out.WriteString("data: ")
 		out.Write(completed)
@@ -278,9 +316,15 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, upstream *http.Response, f
 	}
 
 	// absorbUsage records token counts from one chunk, keeping already-captured
-	// values when a later frame reports nothing.
+	// values when a later frame reports nothing. The extractor follows the
+	// upstream's usage-block shape (see usageResponses).
 	absorbUsage := func(payload []byte) {
-		pt, ct, cached := extractChunkUsage(payload)
+		var pt, ct, cached *int
+		if usageResponses {
+			pt, ct, cached = extractChunkUsageResponses(payload)
+		} else {
+			pt, ct, cached = extractChunkUsage(payload)
+		}
 		if pt != nil {
 			promptTokens = pt
 		}
@@ -385,11 +429,48 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, upstream *http.Response, f
 					return promptTokens, completionTokens, cachedTokens, nil
 				}
 				if translate && format == StreamFormatResponses {
-					translated, model, usage, details, toolDeltas, ok := translateChatChunk(payload)
+					// In-band upstream error frame: some upstreams answer a 200 SSE
+					// stream with a chunk whose payload is a bare top-level "error"
+					// object (quota hit or provider fault mid-generation). Feeding it
+					// to translateChatChunk silently DROPPED it — no choices means no
+					// events — so the client saw a clean, empty completion and the
+					// account kept a perfect health record. Detect it, tell the client
+					// via the terminal error event, and fail the stream so the caller
+					// books the failure and rotates. Passthrough streams are exempt:
+					// a chat client understands a raw error chunk natively, and it is
+					// already forwarded verbatim below.
+					var frame struct {
+						Error *struct {
+							Message string `json:"message"`
+						} `json:"error"`
+					}
+					if json.Unmarshal(payload, &frame) == nil && frame.Error != nil {
+						if msg := frame.Error.Message; msg != "" {
+							emitStreamError(msg)
+							return promptTokens, completionTokens, cachedTokens, fmt.Errorf("upstream error frame mid-stream: %s", msg)
+						}
+						emitStreamError("upstream error frame mid-stream")
+						return promptTokens, completionTokens, cachedTokens, fmt.Errorf("upstream error frame mid-stream")
+					}
+					translated, model, usage, details, toolDeltas, finishReason, textDelta, refusalDelta, ok := translateChatChunk(payload)
 					if model != "" {
 						respModel = model
 					}
-					if usage != nil {
+					if textDelta != "" {
+						accText += textDelta
+					}
+					if refusalDelta != "" {
+						accRefusal += refusalDelta
+					}
+					if finishReason != "" {
+						lastFinishReason = finishReason
+					}
+					// Only a usage frame that actually carries counts may replace the
+					// captured ones: several upstreams terminate the stream with a
+					// trailing "usage":{} (or all zeros), and that empty frame used to
+					// CLOBBER the real counts captured earlier — response.completed
+					// then advertised a free, empty generation.
+					if usage != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.TotalTokens > 0) {
 						lastUsage = *usage
 						sawUsage = true
 					}
@@ -465,13 +546,15 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, upstream *http.Response, f
 // send `"usage":{}` or an all-zero block on the terminal frame used to CLOBBER
 // the real counts captured from an earlier chunk, logging 0 prompt / 0
 // completion alongside a non-zero cached_tokens. Mirrors extractChatUsage.
+// Counts decode as float64, not int: some upstreams emit 123.0, which fails an
+// int decode and used to drop the whole chunk's usage (see decodeCount).
 func extractChunkUsage(payload []byte) (*int, *int, *int) {
 	var c struct {
 		Usage *struct {
-			PromptTokens        int `json:"prompt_tokens"`
-			CompletionTokens    int `json:"completion_tokens"`
+			PromptTokens        float64 `json:"prompt_tokens"`
+			CompletionTokens    float64 `json:"completion_tokens"`
 			PromptTokensDetails *struct {
-				CachedTokens int `json:"cached_tokens"`
+				CachedTokens float64 `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
 	}
@@ -480,13 +563,44 @@ func extractChunkUsage(payload []byte) (*int, *int, *int) {
 	}
 	var cached *int
 	if d := c.Usage.PromptTokensDetails; d != nil && d.CachedTokens > 0 {
-		v := d.CachedTokens
+		v := decodeCount(d.CachedTokens)
 		cached = &v
 	}
 	if c.Usage.PromptTokens <= 0 && c.Usage.CompletionTokens <= 0 {
 		return nil, nil, cached
 	}
-	pt, ct := c.Usage.PromptTokens, c.Usage.CompletionTokens
+	pt, ct := decodeCount(c.Usage.PromptTokens), decodeCount(c.Usage.CompletionTokens)
+	return &pt, &ct, cached
+}
+
+// extractChunkUsageResponses is the responses-shape twin of extractChunkUsage:
+// it reads input_tokens/output_tokens/input_tokens_details.cached_tokens from
+// an upstream chunk that is already Responses-shaped (the native /v1/responses
+// passthrough). Same empty-block guard, same float-tolerant decoding — the
+// passthrough must not log zero tokens just because its upstream names the
+// fields differently than the chat path.
+func extractChunkUsageResponses(payload []byte) (*int, *int, *int) {
+	var c struct {
+		Usage *struct {
+			InputTokens        float64 `json:"input_tokens"`
+			OutputTokens       float64 `json:"output_tokens"`
+			InputTokensDetails *struct {
+				CachedTokens float64 `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(payload, &c) != nil || c.Usage == nil {
+		return nil, nil, nil
+	}
+	var cached *int
+	if d := c.Usage.InputTokensDetails; d != nil && d.CachedTokens > 0 {
+		v := decodeCount(d.CachedTokens)
+		cached = &v
+	}
+	if c.Usage.InputTokens <= 0 && c.Usage.OutputTokens <= 0 {
+		return nil, nil, cached
+	}
+	pt, ct := decodeCount(c.Usage.InputTokens), decodeCount(c.Usage.OutputTokens)
 	return &pt, &ct, cached
 }
 
@@ -597,11 +711,15 @@ type usageDetails struct {
 // translateChatChunk converts one chat-completions SSE data payload into one or
 // more responses-format events. toolDeltas carries any streamed tool_call
 // fragments for the caller to buffer (they can't be translated statelessly).
+// finishReason (last non-empty wins at the caller) drives the terminal
+// completed/incomplete status; textDelta/refusalDelta expose choice 0's answer
+// fragments so the caller can accumulate the message output item that
+// response.completed must carry alongside the tool calls.
 func translateChatChunk(payload []byte) (events []sseEvent, model string, usage *struct {
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
 	TotalTokens  int `json:"total_tokens"`
-}, details *usageDetails, toolDeltas []toolCallDelta, ok bool) {
+}, details *usageDetails, toolDeltas []toolCallDelta, finishReason, textDelta, refusalDelta string, ok bool) {
 	var chunk struct {
 		Model   string `json:"model"`
 		Choices []struct {
@@ -632,7 +750,7 @@ func translateChatChunk(payload []byte) (events []sseEvent, model string, usage 
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(payload, &chunk); err != nil {
-		return nil, "", nil, nil, nil, false
+		return nil, "", nil, nil, nil, "", "", "", false
 	}
 	model = chunk.Model
 	if chunk.Usage != nil {
@@ -657,6 +775,11 @@ func translateChatChunk(payload []byte) (events []sseEvent, model string, usage 
 		// no longer forwards n upstream, so this should not arise in practice.
 		if ch.Index != 0 {
 			continue
+		}
+		textDelta = ch.Delta.Content
+		refusalDelta = ch.Delta.Refusal
+		if ch.FinishReason != nil && *ch.FinishReason != "" {
+			finishReason = *ch.FinishReason
 		}
 		if ch.Delta.Content != "" {
 			b, _ := json.Marshal(map[string]any{
@@ -700,20 +823,45 @@ func translateChatChunk(payload []byte) (events []sseEvent, model string, usage 
 			events = append(events, sseEvent{event: "response.output_text.done", data: b})
 		}
 	}
-	return events, model, usage, details, toolDeltas, len(events) > 0
+	return events, model, usage, details, toolDeltas, finishReason, textDelta, refusalDelta, len(events) > 0
+}
+
+// completionStatus maps the chat finish_reason onto the Responses terminal
+// status. "length" means the max_output_tokens budget cut the generation short
+// and "content_filter" means a filter did — both are INCOMPLETE responses, and
+// the incomplete_details reason tells the client which cap to raise. Every
+// other reason (stop, tool_calls, vendor variants) is a clean completion:
+// inventing "incomplete" for unknown strings would make clients retry or flag
+// generations that actually finished.
+func completionStatus(finishReason string) (status string, incompleteDetails map[string]any) {
+	switch finishReason {
+	case "length":
+		return "incomplete", map[string]any{"reason": "max_output_tokens"}
+	case "content_filter":
+		return "incomplete", map[string]any{"reason": "content_filter"}
+	default:
+		return "completed", nil
+	}
 }
 
 func buildResponseCompleted(model string, usage struct {
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
 	TotalTokens  int `json:"total_tokens"`
-}, details *usageDetails, sawUsage bool, outputItems []any) []byte {
+}, details *usageDetails, sawUsage bool, outputItems []any, finishReason string) []byte {
+	status, incompleteDetails := completionStatus(finishReason)
 	body := map[string]any{
 		"id":         "resp_" + randomID(),
 		"object":     "response",
 		"created_at": time.Now().Unix(),
 		"model":      model,
-		"status":     "completed",
+		"status":     status,
+	}
+	// incomplete_details is a truncation marker: it exists ONLY on incomplete
+	// responses, and emitting an empty one on a completed response makes strict
+	// clients treat the generation as truncated.
+	if incompleteDetails != nil {
+		body["incomplete_details"] = incompleteDetails
 	}
 	if len(outputItems) > 0 {
 		body["output"] = outputItems

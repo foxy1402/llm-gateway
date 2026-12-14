@@ -2,7 +2,10 @@ services:
   gateway:
     image: ghcr.io/foxy1402/llm-gateway:latest
     ports:
-      - "8080:8080"
+      # Loopback only: "8080:8080" would also bind the public interface on a
+      # host deploy. The gateway belongs behind a reverse proxy anyway; change
+      # to "0.0.0.0:8080:8080" only if direct exposure is intended.
+      - "127.0.0.1:8080:8080"
     environment:
       GATEWAY_API_KEY: "gw-change-me"
       DASHBOARD_PASSWORD: "change-me"

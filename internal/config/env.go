@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 type Env struct {
 	APIKey                        string
+	AdminAPIKey                   string
 	DashboardPassword             string
 	DashboardSecret               string
 	Listen                        string
@@ -52,11 +54,17 @@ type BanConfig struct {
 	BanTime     time.Duration // base ban duration, doubles per repeat offense
 	MaxBan      time.Duration // cap for the escalated ban duration
 	BehindProxy bool          // read client IP from X-Forwarded-For/X-Real-IP (PaaS behind a LB)
+	// TrustedRanges is an optional CIDR allowlist. When non-empty,
+	// X-Forwarded-For is honored only when the direct peer (RemoteAddr) falls
+	// inside one of these ranges — closing the spoofed-XFF hole that exists
+	// when the port is reachable directly.
+	TrustedRanges []*net.IPNet
 }
 
 func LoadEnv() (*Env, error) {
 	e := &Env{
 		APIKey:            os.Getenv("GATEWAY_API_KEY"),
+		AdminAPIKey:       os.Getenv("ADMIN_API_KEY"),
 		DashboardPassword: os.Getenv("DASHBOARD_PASSWORD"),
 		DashboardSecret:   os.Getenv("DASHBOARD_SECRET"),
 		Listen:            normalizeListen(getEnv("GATEWAY_LISTEN", ":8080")),
@@ -70,6 +78,24 @@ func LoadEnv() (*Env, error) {
 		MaxBan:      getEnvDur("BAN_MAX_TIME", 24*time.Hour),
 		BehindProxy: os.Getenv("TRUSTED_PROXY") == "1",
 	}
+	// TRUSTED_PROXY_RANGES: comma-separated CIDRs whose direct peers (the load
+	// balancers) are allowed to set X-Forwarded-For/X-Real-IP. A bad entry is
+	// logged and skipped; if none parse the setting stays empty and the legacy
+	// trust-every-peer behavior applies.
+	if raw := os.Getenv("TRUSTED_PROXY_RANGES"); raw != "" {
+		for _, entry := range strings.Split(raw, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			_, n, err := net.ParseCIDR(entry)
+			if err != nil {
+				slog.Warn("invalid TRUSTED_PROXY_RANGES entry, ignoring it", "entry", entry)
+				continue
+			}
+			e.BanCfg.TrustedRanges = append(e.BanCfg.TrustedRanges, n)
+		}
+	}
 	// Default of 25MB comfortably covers base64-encoded vision/OCR payloads
 	// (a single high-res image commonly runs 5-20MB as base64 JSON) while still
 	// bounding worst-case memory per request; raise it if callers send larger
@@ -77,6 +103,12 @@ func LoadEnv() (*Env, error) {
 	e.MaxRequestBodyMB = getEnvInt("MAX_REQUEST_BODY_MB", 25)
 	if e.MaxRequestBodyMB <= 0 {
 		e.MaxRequestBodyMB = 25
+	}
+	// Clamp: main.go turns this into int64(mb) << 20 bytes, and anything past
+	// 4096 (4 GiB per request) is almost certainly a misconfiguration anyway.
+	if e.MaxRequestBodyMB > 4096 {
+		slog.Warn("MAX_REQUEST_BODY_MB above 4096 is clamped", "requested", e.MaxRequestBodyMB)
+		e.MaxRequestBodyMB = 4096
 	}
 	// Per-provider self-heal attempt cap: how many accounts of ONE provider get
 	// tried within a single request before giving up on it. Default 10 covers

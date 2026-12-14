@@ -30,7 +30,7 @@ func (f *fakeFlusher) Flush() { f.n++ }
 
 func TestTranslateChunkToResponses(t *testing.T) {
 	payload := []byte(`{"id":"x","model":"m","choices":[{"delta":{"content":"Hi"},"finish_reason":null}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
-	events, model, usage, _, _, ok := translateChatChunk(payload)
+	events, model, usage, _, _, _, _, _, ok := translateChatChunk(payload)
 	if !ok {
 		t.Fatal("translation failed")
 	}
@@ -49,7 +49,7 @@ func TestTranslateChunkToResponses(t *testing.T) {
 // on prompt-cache reads still see cached_tokens in the emitted usage block.
 func TestTranslateChunkPreservesCacheDetails(t *testing.T) {
 	payload := []byte(`{"id":"x","model":"m","choices":[{"delta":{"content":"Hi"},"finish_reason":null}],"usage":{"prompt_tokens":1300,"completion_tokens":42,"total_tokens":1342,"prompt_tokens_details":{"cached_tokens":1152},"completion_tokens_details":{"reasoning_tokens":5}}}`)
-	_, _, usage, details, _, ok := translateChatChunk(payload)
+	_, _, usage, details, _, _, _, _, ok := translateChatChunk(payload)
 	if !ok || usage == nil {
 		t.Fatalf("translation failed: ok=%v usage=%v", ok, usage)
 	}
@@ -78,7 +78,7 @@ func TestBuildResponseCompletedIncludesCacheDetails(t *testing.T) {
 		PromptTokensDetails:     json.RawMessage(`{"cached_tokens":1152}`),
 		CompletionTokensDetails: json.RawMessage(`{"reasoning_tokens":5}`),
 	}
-	out := buildResponseCompleted("m", usage, details, true, nil)
+	out := buildResponseCompleted("m", usage, details, true, nil, "")
 	s := string(out)
 	for _, want := range []string{`"input_tokens":1300`, `"output_tokens":42`, `"cached_tokens":1152`, `"reasoning_tokens":5`} {
 		if !strings.Contains(s, want) {
@@ -102,7 +102,7 @@ func TestStreamTranslateEmitsFunctionCallEvents(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	p := &Proxy{}
-	if _, _, _, err := p.streamResponse(rec, upstream, StreamFormatResponses, true, context.Background()); err != nil {
+	if _, _, _, err := p.streamResponse(rec, upstream, StreamFormatResponses, true, false, context.Background()); err != nil {
 		t.Fatalf("stream: %v", err)
 	}
 	out := rec.Body.String()

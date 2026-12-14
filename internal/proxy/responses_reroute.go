@@ -140,6 +140,7 @@ func chatResponseToSingleShotSSE(chatJSON []byte) []byte {
 		Choices []struct {
 			Message struct {
 				Content   json.RawMessage `json:"content"`
+				Refusal   string          `json:"refusal"`
 				ToolCalls json.RawMessage `json:"tool_calls"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
@@ -158,6 +159,12 @@ func chatResponseToSingleShotSSE(chatJSON []byte) []byte {
 	// content shapes, so no text is silently dropped from the delta.
 	if text := extractChatMessageText(choice.Message.Content); text != "" {
 		delta["content"] = text
+	}
+	// A refusal IS the model's answer (content is null when it refuses); the
+	// single-shot stream used to deliver an empty delta and the client saw a
+	// blank generation with no explanation.
+	if choice.Message.Refusal != "" {
+		delta["refusal"] = choice.Message.Refusal
 	}
 	if len(choice.Message.ToolCalls) > 0 {
 		delta["tool_calls"] = withToolCallIndexes(choice.Message.ToolCalls)

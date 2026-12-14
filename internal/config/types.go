@@ -111,6 +111,10 @@ type LogEntry struct {
 	RequestPayload   string `json:"request_payload,omitempty"`
 	ResponseSnippet  string `json:"response_snippet,omitempty"`
 	HealNote         string `json:"heal_note,omitempty"` // which smart-heal rewrote this request (empty = untouched)
+	// Attempts is the per-attempt rotation journal for this request (skips,
+	// transport errors, statuses) — kept OUT of Error so a served-2xx row with
+	// rotated attempts isn't rendered/filtered as an error.
+	Attempts string `json:"attempts,omitempty"`
 }
 
 type LogFilter struct {

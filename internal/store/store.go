@@ -39,6 +39,14 @@ type Store struct {
 	db *sql.DB
 }
 
+// reader is the SELECT surface shared by the pooled handle (*sql.DB) and an
+// open transaction (*sql.Tx). The standalone list methods pass the pool;
+// ExportSQL passes a single transaction so every table of one dump is read
+// from the same snapshot (see export.go for why that matters).
+type reader interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
 func Open(ctx context.Context, path string) (*Store, error) {
 	// Warn loudly when bootstrapping a brand-new database: on a PaaS with a
 	// missing/unmounted volume the gateway would otherwise start clean and
@@ -93,7 +101,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		table   string
 		columns []string
 	}{
-		{"request_log", []string{"upstream_url TEXT DEFAULT ''", "request_payload TEXT DEFAULT ''", "response_snippet TEXT DEFAULT ''", "cached_tokens INTEGER", "heal_note TEXT DEFAULT ''"}},
+		{"request_log", []string{"upstream_url TEXT DEFAULT ''", "request_payload TEXT DEFAULT ''", "response_snippet TEXT DEFAULT ''", "cached_tokens INTEGER", "heal_note TEXT DEFAULT ''", "attempts TEXT DEFAULT ''"}},
 		{"providers", []string{"token_param_mode TEXT NOT NULL DEFAULT ''", "proxy_rotate INTEGER NOT NULL DEFAULT 0"}},
 		// provider_accounts.model (per-key model pin) and combo_members.account_id
 		// (pin a member to one specific key) were added to schema.sql without a
@@ -280,7 +288,13 @@ func scanProvider(row interface{ Scan(...any) error }) (config.Provider, error) 
 const providerCols = "id, display, base_url, auth_key, model, weight, tags, enabled, responses_native, token_param_mode, proxy_rotate"
 
 func (s *Store) ListProviders() ([]config.Provider, error) {
-	rows, err := s.db.Query("SELECT " + providerCols + " FROM providers ORDER BY id")
+	return s.listProviders(s.db)
+}
+
+// listProviders reads the provider list through r — the pooled handle, or the
+// snapshot transaction ExportSQL pins a whole dump to.
+func (s *Store) listProviders(r reader) ([]config.Provider, error) {
+	rows, err := r.Query("SELECT " + providerCols + " FROM providers ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -299,11 +313,11 @@ func (s *Store) ListProviders() ([]config.Provider, error) {
 	rows.Close()
 	// Hydrate accounts + fetched model pool per provider in two batched queries
 	// rather than N*N round trips.
-	accounts, err := s.allProviderAccounts()
+	accounts, err := s.allProviderAccounts(r)
 	if err != nil {
 		return nil, err
 	}
-	models, err := s.allProviderModels()
+	models, err := s.allProviderModels(r)
 	if err != nil {
 		return nil, err
 	}
@@ -420,8 +434,8 @@ func (s *Store) providerAccounts(providerID string) ([]config.Account, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) allProviderAccounts() (map[string][]config.Account, error) {
-	rows, err := s.db.Query("SELECT " + accountCols + " FROM provider_accounts ORDER BY provider_id, position, id")
+func (s *Store) allProviderAccounts(r reader) (map[string][]config.Account, error) {
+	rows, err := r.Query("SELECT " + accountCols + " FROM provider_accounts ORDER BY provider_id, position, id")
 	if err != nil {
 		return nil, err
 	}
@@ -454,8 +468,8 @@ func (s *Store) providerModels(providerID string) ([]string, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) allProviderModels() (map[string][]string, error) {
-	rows, err := s.db.Query("SELECT provider_id, model_id FROM provider_models ORDER BY provider_id, position, model_id")
+func (s *Store) allProviderModels(r reader) (map[string][]string, error) {
+	rows, err := r.Query("SELECT provider_id, model_id FROM provider_models ORDER BY provider_id, position, model_id")
 	if err != nil {
 		return nil, err
 	}
@@ -550,6 +564,71 @@ func replaceAccountsTx(tx *sql.Tx, providerID string, accounts []config.Account)
 	return nil
 }
 
+// UpdateAccountFields patches individual columns of ONE account row in place —
+// a direct UPDATE rather than the full diff-based ReplaceAccounts swap, for
+// the dashboard's per-field toggles: rewriting the whole pool to flip one
+// key's enabled flag (or move its egress pin) would race a concurrent editor
+// whose changes the caller never saw. A nil pointer leaves that column
+// untouched; proxyID is passed through as-is with no pool-membership check
+// (the caller validates the proxies.id before calling). found reports
+// whether the (provider_id, id) row exists at all.
+func (s *Store) UpdateAccountFields(providerID, accountID string, enabled *bool, proxyID *string) (found bool, err error) {
+	var set []string
+	var args []any
+	if enabled != nil {
+		set = append(set, "enabled = ?")
+		args = append(args, boolToInt(*enabled))
+	}
+	if proxyID != nil {
+		set = append(set, "proxy_id = ?")
+		args = append(args, *proxyID)
+	}
+	if len(set) == 0 {
+		return false, errors.New("update account: no fields to set")
+	}
+	args = append(args, providerID, accountID)
+	res, err := s.db.Exec("UPDATE provider_accounts SET "+strings.Join(set, ", ")+" WHERE provider_id = ? AND id = ?", args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// SetProviderEnabled flips one provider's enabled flag in place — a direct
+// row update rather than a full upsert, so the dashboard toggle cannot clobber
+// fields another editor changed between the caller's read and this write.
+// found reports whether the provider id exists.
+func (s *Store) SetProviderEnabled(id string, enabled bool) (found bool, err error) {
+	res, err := s.db.Exec("UPDATE providers SET enabled = ? WHERE id = ?", boolToInt(enabled), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// SetComboEnabled flips one combo's enabled flag in place (see
+// SetProviderEnabled for why a direct row update rather than an upsert).
+// found reports whether the combo id exists.
+func (s *Store) SetComboEnabled(id string, enabled bool) (found bool, err error) {
+	res, err := s.db.Exec("UPDATE combos SET enabled = ? WHERE id = ?", boolToInt(enabled), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // ReplaceModels swaps the fetched model pool for a provider atomically.
 func (s *Store) ReplaceModels(providerID string, models []string) error {
 	tx, err := s.db.Begin()
@@ -574,7 +653,12 @@ func (s *Store) ReplaceModels(providerID string, models []string) error {
 // --- Combos ---
 
 func (s *Store) ListCombos() ([]config.Combo, error) {
-	rows, err := s.db.Query("SELECT id, display_name, rotation, enabled, proxy_rotate FROM combos ORDER BY id")
+	return s.listCombos(s.db)
+}
+
+// listCombos reads combos and their members through r — see listProviders.
+func (s *Store) listCombos(r reader) ([]config.Combo, error) {
+	rows, err := r.Query("SELECT id, display_name, rotation, enabled, proxy_rotate FROM combos ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -600,7 +684,7 @@ func (s *Store) ListCombos() ([]config.Combo, error) {
 	}
 	rows.Close()
 	for i := range out {
-		members, err := s.listComboMembers(out[i].ID)
+		members, err := s.listComboMembers(r, out[i].ID)
 		if err != nil {
 			return nil, err
 		}
@@ -623,7 +707,7 @@ func (s *Store) GetCombo(id string) (*config.Combo, error) {
 		return nil, err
 	}
 	c.Enabled = enabled != 0
-	members, err := s.listComboMembers(c.ID)
+	members, err := s.listComboMembers(s.db, c.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -631,8 +715,8 @@ func (s *Store) GetCombo(id string) (*config.Combo, error) {
 	return &c, nil
 }
 
-func (s *Store) listComboMembers(comboID string) ([]config.ComboMember, error) {
-	rows, err := s.db.Query("SELECT provider_id, COALESCE(account_id, ''), model, token_param_mode FROM combo_members WHERE combo_id = ? ORDER BY position", comboID)
+func (s *Store) listComboMembers(r reader, comboID string) ([]config.ComboMember, error) {
+	rows, err := r.Query("SELECT provider_id, COALESCE(account_id, ''), model, token_param_mode FROM combo_members WHERE combo_id = ? ORDER BY position", comboID)
 	if err != nil {
 		return nil, err
 	}
@@ -690,7 +774,12 @@ func (s *Store) DeleteCombo(id string) error {
 
 // ListProxies returns the whole pool (enabled and disabled) in rotation order.
 func (s *Store) ListProxies() ([]config.ProxyEntry, error) {
-	rows, err := s.db.Query("SELECT id, label, url, enabled, position FROM proxies ORDER BY position, id")
+	return s.listProxies(s.db)
+}
+
+// listProxies reads the proxy pool through r — see listProviders.
+func (s *Store) listProxies(r reader) ([]config.ProxyEntry, error) {
+	rows, err := r.Query("SELECT id, label, url, enabled, position FROM proxies ORDER BY position, id")
 	if err != nil {
 		return nil, err
 	}
@@ -742,10 +831,10 @@ func (s *Store) LogRequest(e config.LogEntry) error {
 		e.Timestamp = time.Now().Unix()
 	}
 	_, err := s.db.Exec(`INSERT INTO request_log
-		(ts, model_in, provider_used, endpoint, status, latency_ms, prompt_tokens, completion_tokens, cached_tokens, error, upstream_url, request_payload, response_snippet, heal_note)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(ts, model_in, provider_used, endpoint, status, latency_ms, prompt_tokens, completion_tokens, cached_tokens, error, upstream_url, request_payload, response_snippet, heal_note, attempts)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.Timestamp, e.ModelIn, e.ProviderUsed, e.Endpoint, e.Status, e.LatencyMs, e.PromptTokens, e.CompletionTokens, e.CachedTokens, e.Error,
-		e.UpstreamURL, e.RequestPayload, e.ResponseSnippet, e.HealNote)
+		e.UpstreamURL, e.RequestPayload, e.ResponseSnippet, e.HealNote, e.Attempts)
 	return err
 }
 
@@ -771,7 +860,7 @@ func (s *Store) QueryLogs(f config.LogFilter) ([]config.LogEntry, error) {
 		where = append(where, "ts < ?")
 		args = append(args, f.Until)
 	}
-	q := "SELECT id, ts, model_in, provider_used, endpoint, status, latency_ms, prompt_tokens, completion_tokens, cached_tokens, COALESCE(error,''), COALESCE(upstream_url,''), COALESCE(request_payload,''), COALESCE(response_snippet,''), COALESCE(heal_note,'') FROM request_log"
+	q := "SELECT id, ts, model_in, provider_used, endpoint, status, latency_ms, prompt_tokens, completion_tokens, cached_tokens, COALESCE(error,''), COALESCE(upstream_url,''), COALESCE(request_payload,''), COALESCE(response_snippet,''), COALESCE(heal_note,''), COALESCE(attempts,'') FROM request_log"
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -797,7 +886,7 @@ func (s *Store) QueryLogs(f config.LogFilter) ([]config.LogEntry, error) {
 	for rows.Next() {
 		var e config.LogEntry
 		var prompt, completion, cached sql.NullInt64
-		if err := rows.Scan(&e.ID, &e.Timestamp, &e.ModelIn, &e.ProviderUsed, &e.Endpoint, &e.Status, &e.LatencyMs, &prompt, &completion, &cached, &e.Error, &e.UpstreamURL, &e.RequestPayload, &e.ResponseSnippet, &e.HealNote); err != nil {
+		if err := rows.Scan(&e.ID, &e.Timestamp, &e.ModelIn, &e.ProviderUsed, &e.Endpoint, &e.Status, &e.LatencyMs, &prompt, &completion, &cached, &e.Error, &e.UpstreamURL, &e.RequestPayload, &e.ResponseSnippet, &e.HealNote, &e.Attempts); err != nil {
 			return nil, err
 		}
 		if prompt.Valid {
@@ -822,9 +911,9 @@ func (s *Store) GetLog(id int64) (*config.LogEntry, error) {
 	var e config.LogEntry
 	var prompt, completion, cached sql.NullInt64
 	err := s.db.QueryRow(
-		"SELECT id, ts, model_in, provider_used, endpoint, status, latency_ms, prompt_tokens, completion_tokens, cached_tokens, COALESCE(error,''), COALESCE(upstream_url,''), COALESCE(request_payload,''), COALESCE(response_snippet,''), COALESCE(heal_note,'') FROM request_log WHERE id = ?",
+		"SELECT id, ts, model_in, provider_used, endpoint, status, latency_ms, prompt_tokens, completion_tokens, cached_tokens, COALESCE(error,''), COALESCE(upstream_url,''), COALESCE(request_payload,''), COALESCE(response_snippet,''), COALESCE(heal_note,''), COALESCE(attempts,'') FROM request_log WHERE id = ?",
 		id,
-	).Scan(&e.ID, &e.Timestamp, &e.ModelIn, &e.ProviderUsed, &e.Endpoint, &e.Status, &e.LatencyMs, &prompt, &completion, &cached, &e.Error, &e.UpstreamURL, &e.RequestPayload, &e.ResponseSnippet, &e.HealNote)
+	).Scan(&e.ID, &e.Timestamp, &e.ModelIn, &e.ProviderUsed, &e.Endpoint, &e.Status, &e.LatencyMs, &prompt, &completion, &cached, &e.Error, &e.UpstreamURL, &e.RequestPayload, &e.ResponseSnippet, &e.HealNote, &e.Attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1015,7 +1104,12 @@ func (s *Store) SetSettings(kv map[string]string) error {
 }
 
 func (s *Store) AllSettings() (map[string]string, error) {
-	rows, err := s.db.Query("SELECT key, value FROM settings ORDER BY key")
+	return s.allSettings(s.db)
+}
+
+// allSettings reads the settings table through r — see listProviders.
+func (s *Store) allSettings(r reader) (map[string]string, error) {
+	rows, err := r.Query("SELECT key, value FROM settings ORDER BY key")
 	if err != nil {
 		return nil, err
 	}

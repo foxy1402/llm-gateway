@@ -25,6 +25,16 @@ type app struct {
 // registerRoutes wires all HTTP routes.
 func registerRoutes(mux *http.ServeMux, a *app) {
 	apiKey := auth.APIKey(a.env.APIKey)
+	// /admin/* must not accept the client-facing inference key: anyone holding
+	// GATEWAY_API_KEY could export every upstream key in plaintext or replace
+	// the whole config. When ADMIN_API_KEY is set, guard the admin surface with
+	// it instead. Falling back to GATEWAY_API_KEY is the single-operator
+	// default — set ADMIN_API_KEY once the inference key is distributed to
+	// client apps.
+	adminKey := apiKey
+	if a.env.AdminAPIKey != "" {
+		adminKey = auth.APIKey(a.env.AdminAPIKey)
+	}
 
 	// Public.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -52,11 +62,11 @@ func registerRoutes(mux *http.ServeMux, a *app) {
 	mux.Handle("POST /v1/embeddings", apiKey(handleProxy(a, registry.EndpointEmbeddings)))
 	mux.Handle("GET /v1/models", apiKey(proxy.ModelsHandler(a.reg)))
 
-	// Admin (API-key).
-	mux.Handle("GET /admin/status", apiKey(http.HandlerFunc(a.adminStatus)))
-	mux.Handle("POST /admin/reload", apiKey(http.HandlerFunc(a.adminReload)))
-	mux.Handle("GET /admin/export", apiKey(http.HandlerFunc(a.adminExport)))
-	mux.Handle("POST /admin/import", apiKey(http.HandlerFunc(a.adminImport)))
+	// Admin (ADMIN_API_KEY when set, else the gateway key — see adminKey above).
+	mux.Handle("GET /admin/status", adminKey(http.HandlerFunc(a.adminStatus)))
+	mux.Handle("POST /admin/reload", adminKey(http.HandlerFunc(a.adminReload)))
+	mux.Handle("GET /admin/export", adminKey(http.HandlerFunc(a.adminExport)))
+	mux.Handle("POST /admin/import", adminKey(http.HandlerFunc(a.adminImport)))
 
 	// Web dashboard (session cookie auth).
 	dashDeps := &dashboard.Deps{

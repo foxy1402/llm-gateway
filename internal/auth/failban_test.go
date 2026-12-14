@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -89,7 +90,12 @@ func TestFailBanEscalates(t *testing.T) {
 	f, nowp := testGate(config.BanConfig{MaxFail: 2, FindTime: time.Minute, BanTime: 30 * time.Minute, MaxBan: 24 * time.Hour})
 	banIP := "1.2.3.4"
 	burnIn := func() {
-		*nowp = nowp.Add(f.cfg.MaxBan) // jump past any active ban
+		if st := f.ips[banIP]; st != nil {
+			// Jump past the active ban but stay INSIDE the post-expiry grace
+			// window (FindTime) so the escalation strike is retained — beyond
+			// it a stale strike is evicted and escalation starts over.
+			*nowp = time.Unix(st.Until, 0).Add(f.cfg.FindTime / 2)
+		}
 		drive(f, banIP, http.StatusUnauthorized, "")
 		drive(f, banIP, http.StatusUnauthorized, "")
 	}
@@ -104,6 +110,59 @@ func TestFailBanEscalates(t *testing.T) {
 	second := time.Unix(st.Until, 0).Sub(*nowp)
 	if second < 59*time.Minute || second > 60*time.Minute {
 		t.Fatalf("second ban %v, want ~60m", second)
+	}
+}
+
+// Map-saturation regression: an expired strike must eventually leave the map
+// (ban expiry + FindTime grace elapsed, no recent failures). Before the fix,
+// Level>0 entries were retained forever, so enough banned IPs permanently
+// filled the map and fail() silently stopped counting new addresses.
+func TestFailBanEvictsExpiredStrikeAfterGrace(t *testing.T) {
+	f, nowp := testGate(config.BanConfig{MaxFail: 1, FindTime: time.Minute, BanTime: 30 * time.Minute})
+	drive(f, "1.2.3.4", http.StatusUnauthorized, "") // instant ban: Level 1
+	*nowp = nowp.Add(31*time.Minute + time.Minute)   // ban expired AND grace elapsed
+	if code, _ := drive(f, "1.2.3.4", http.StatusOK, ""); code != http.StatusOK {
+		t.Fatalf("want request through after grace, got %d", code)
+	}
+	if st := f.ips["1.2.3.4"]; st != nil {
+		t.Fatalf("expired strike not evicted: %+v", st)
+	}
+	// The strike is gone, so a fresh offense escalates from level 1 again
+	// (30m ban), not 60m.
+	drive(f, "1.2.3.4", http.StatusUnauthorized, "")
+	if st := f.ips["1.2.3.4"]; st == nil || st.Level != 1 {
+		t.Fatalf("want fresh level-1 ban after grace, got %+v", st)
+	}
+}
+
+// With TrustedRanges set, forwarded headers count only when the direct peer is
+// inside a range; a peer outside them falls back to its RemoteAddr so a client
+// that reaches the port directly cannot rotate spoofed XFF identities.
+func TestClientIPTrustedRanges(t *testing.T) {
+	_, lb, _ := net.ParseCIDR("10.0.0.0/8")
+	_, dc, _ := net.ParseCIDR("192.168.0.0/16")
+	cfg := config.BanConfig{MaxFail: 5, BehindProxy: true, TrustedRanges: []*net.IPNet{lb, dc}}
+
+	clientIP := func(remote, xff, xreal string) string {
+		req := httptest.NewRequest("POST", "/", nil)
+		req.RemoteAddr = remote
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		if xreal != "" {
+			req.Header.Set("X-Real-IP", xreal)
+		}
+		return NewFailBan(cfg, "", nil).ClientIP(req)
+	}
+
+	if got := clientIP("10.0.0.1:9000", "198.51.100.9", ""); got != "198.51.100.9" {
+		t.Fatalf("trusted peer: XFF must be honored, got %q", got)
+	}
+	if got := clientIP("192.168.1.5:9000", "", "198.51.100.9"); got != "198.51.100.9" {
+		t.Fatalf("trusted peer: X-Real-IP must be honored, got %q", got)
+	}
+	if got := clientIP("203.0.113.7:9000", "6.6.6.6", "6.6.6.6"); got != "203.0.113.7" {
+		t.Fatalf("untrusted peer must fall back to RemoteAddr, got %q", got)
 	}
 }
 
@@ -170,7 +229,10 @@ func TestClientIP(t *testing.T) {
 }
 
 func TestFailBanPersistenceRoundTrip(t *testing.T) {
-	f, _ := testGate(config.BanConfig{MaxFail: 2, FindTime: time.Minute, BanTime: 30 * time.Minute})
+	// Wall-clock gate: NewFailBan's load-time sweep runs with time.Now (the
+	// clock hook is only installed after construction), so the persisted ban
+	// must be live under the real clock to survive the restart sweep.
+	f := NewFailBan(config.BanConfig{MaxFail: 2, FindTime: time.Minute, BanTime: 30 * time.Minute}, "", nil)
 	drive(f, "1.2.3.4", http.StatusUnauthorized, "")
 	drive(f, "1.2.3.4", http.StatusUnauthorized, "") // banned now
 	blob, err := json.Marshal(f.ips)
@@ -178,9 +240,7 @@ func TestFailBanPersistenceRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulated restart: a fresh instance loads the persisted blob.
-	now := time.Unix(1_700_000_000, 0)
 	restarted := NewFailBan(config.BanConfig{MaxFail: 2}, string(blob), nil)
-	restarted.now = func() time.Time { return now }
 	if code, calls := drive(restarted, "1.2.3.4", http.StatusOK, ""); code != http.StatusTooManyRequests || calls != 0 {
 		t.Fatalf("ban lost across restart: got %d calls=%d", code, calls)
 	}

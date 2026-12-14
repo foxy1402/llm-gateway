@@ -5,15 +5,19 @@ on:
     branches: [main, master]
     tags: ["v*"]
 
-permissions:
-  contents: read
-  packages: write
+# Overlapping main pushes would race each other for the :latest tag; only the
+# newest push gets to publish.
+concurrency:
+  group: release
+  cancel-in-progress: true
 
 jobs:
   # Gate the image push on the same checks CI runs, so a red main can never
   # publish a broken :latest.
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -40,6 +44,9 @@ jobs:
   docker:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4

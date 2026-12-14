@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS request_log (
     upstream_url      TEXT DEFAULT '',
     request_payload   TEXT DEFAULT '',
     response_snippet  TEXT DEFAULT '',
-    heal_note         TEXT DEFAULT ''
+    heal_note         TEXT DEFAULT '',
+    attempts          TEXT DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_log_ts ON request_log(ts DESC);

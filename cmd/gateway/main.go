@@ -75,7 +75,11 @@ func run() error {
 
 	registerRoutes(mux, a)
 
-	handler := middleware.Recover(middleware.Logger(mux))
+	// Logger OUTSIDE Recover: a recovered panic then goes through the
+	// status-tracking writer, so the logger records the 500 Recover writes
+	// instead of a statusless 0, and Recover can tell (via the recorded status)
+	// whether headers were already committed mid-stream.
+	handler := middleware.Logger(middleware.Recover(mux))
 
 	srv := &http.Server{
 		Addr:              env.Listen,
@@ -124,8 +128,12 @@ func run() error {
 		_ = srv.Close()
 	}
 	// p.log fires its SQLite writes fire-and-forget — drain them so the final
-	// requests' logs actually land before the process exits.
-	px.WaitLogs()
+	// requests' logs actually land before the process exits. CloseLogs (not
+	// WaitLogs) first marks the log pipeline closed and THEN waits: a handler
+	// that outlived even srv.Close (long SSE stream, hung upstream) could
+	// otherwise call p.log after WaitLogs returns and race the WaitGroup. Once
+	// closed, those late writes are dropped instead of racing.
+	px.CloseLogs()
 	return shutdownErr
 }
 

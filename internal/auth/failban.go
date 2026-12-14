@@ -138,8 +138,16 @@ func (f *FailBan) Guard(next http.Handler) http.Handler {
 // entry is attacker-controllable (leftmost would let a brute-forcer rotate a
 // spoofed first hop and never accumulate failures). Platforms that overwrite
 // XFF entirely send a single entry, where rightmost is that entry anyway.
+//
+// When TrustedRanges is set, the forwarded headers are honored ONLY when the
+// directly-connected peer (RemoteAddr host) falls inside one of those ranges.
+// Otherwise a client that reaches the port directly — not through the load
+// balancer — could present a fresh spoofed XFF per request and never
+// accumulate failures; such a peer falls through to its RemoteAddr, which is
+// what the gate then counts. Empty TrustedRanges keeps the legacy assumption
+// that a single trusted LB fronts every connection.
 func (f *FailBan) ClientIP(r *http.Request) string {
-	if f.cfg.BehindProxy {
+	if f.cfg.BehindProxy && f.peerTrusted(r) {
 		if v := r.Header.Get("X-Forwarded-For"); v != "" {
 			parts := strings.Split(v, ",")
 			if p := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); p != nil {
@@ -163,6 +171,29 @@ func (f *FailBan) ClientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+// peerTrusted reports whether the directly-connected peer's RemoteAddr host
+// falls inside one of the configured trusted proxy ranges. Empty ranges
+// means "trust every peer" (legacy single-LB assumption).
+func (f *FailBan) peerTrusted(r *http.Request) bool {
+	if len(f.cfg.TrustedRanges) == 0 {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, n := range f.cfg.TrustedRanges {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // check reports whether ip is currently banned and prunes stale state so the
 // map stays bounded by recently-active addresses.
 func (f *FailBan) check(ip string) (time.Time, bool) {
@@ -178,10 +209,9 @@ func (f *FailBan) check(ip string) (time.Time, bool) {
 		f.mu.Unlock()
 		return time.Unix(st.Until, 0), true
 	}
-	st.Until = 0
 	var snapshot string
 	changed := false
-	if len(st.Fails) == 0 && st.Level == 0 {
+	if evictable(st, now, f.cfg.FindTime) {
 		delete(f.ips, ip)
 		changed = true
 	}
@@ -258,17 +288,34 @@ func (f *FailBan) banDuration(level int) time.Duration {
 	return d
 }
 
-// sweepLocked drops fully-decayed entries (no ban, no recent failures, no
-// escalation level) so the map stays bounded by addresses that still matter.
-// Level-bearing entries are kept: they were earned by real ban cycles.
+// sweepLocked drops evictable entries so the map stays bounded by addresses
+// that still matter: no recent failures, and either no escalation strike or a
+// strike whose ban expired longer than FindTime ago.
 func (f *FailBan) sweepLocked() {
 	now := f.now()
 	for ip, st := range f.ips {
 		st.prune(now, f.cfg.FindTime)
-		if st.Until <= now.Unix() && len(st.Fails) == 0 && st.Level == 0 {
+		if evictable(st, now, f.cfg.FindTime) {
 			delete(f.ips, ip)
 		}
 	}
+}
+
+// evictable is the single retention rule shared by check and sweepLocked. A
+// Level>0 entry (a repeat offender) used to be kept FOREVER, so a few thousand
+// banned IPs saturated the map and fail() silently stopped counting new
+// addresses — brute-force protection off, persisted across restarts. Now a
+// strike is kept only while its ban is active or for one FindTime of grace
+// past expiry, and only while it has no recent failures; beyond that the
+// entry must go so the map can always make room.
+func evictable(st *ipState, now time.Time, findTime time.Duration) bool {
+	if len(st.Fails) != 0 || st.Until > now.Unix() {
+		return false // active ban or recent failures: still matters
+	}
+	if st.Level == 0 {
+		return true
+	}
+	return st.Until > 0 && st.Until <= now.Add(-findTime).Unix()
 }
 
 func (s *ipState) prune(now time.Time, window time.Duration) {

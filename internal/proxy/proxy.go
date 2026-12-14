@@ -107,6 +107,14 @@ type Proxy struct {
 	// store — otherwise a still-in-flight SQLite write races t.TempDir cleanup
 	// under -race and flakily fails tests with "directory not empty".
 	logWG sync.WaitGroup
+	// logsMu + logsClosed close the WaitGroup race at shutdown: a p.log call
+	// from an in-flight handler can land logWG.Add(1) while (or after)
+	// shutdown's CloseLogs is already inside Wait — sync.WaitGroup panics on
+	// Add racing Wait, and that panic is unrecoverable (it kills the process
+	// from a goroutine). p.log takes the mutex, Add is only allowed while the
+	// closed flag is still unset, and a late logger simply drops its row.
+	logsMu     sync.Mutex
+	logsClosed bool
 }
 
 func New(reg *registry.Registry, st *store.Store, timeout time.Duration) *Proxy {
@@ -336,7 +344,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request, endpoint strin
 	if maxAttempts == 0 {
 		// Every member disabled/missing — previously a silent 502 with no log row.
 		writeError(w, http.StatusBadGateway, "all upstreams failed", "gateway_error")
-		p.log(info.Model, "", endpoint, http.StatusBadGateway, 0, "all upstreams failed: combo has no enabled members", nil, nil, nil, "", string(info.Raw), "", "")
+		p.log(info.Model, "", endpoint, http.StatusBadGateway, 0, "all upstreams failed: combo has no enabled members", nil, nil, nil, "", string(info.Raw), "", "", "")
 		return
 	}
 
@@ -373,20 +381,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request, endpoint strin
 	journalText := func() string {
 		return strings.Join(attemptJournal, "; ")
 	}
-	// withAttempts folds the attempt journal into a SERVED (2xx) row's error
-	// field. Skipped/rotated attempts (dead pinned proxy, retryable statuses)
-	// write no log row of their own, so without this they'd be invisible
-	// whenever a later attempt succeeded — the 200 row is the only trace.
-	withAttempts := func(errMsg string) string {
-		if len(attemptJournal) == 0 {
-			return errMsg
-		}
-		note := "attempts: " + journalText()
-		if errMsg != "" {
-			note += "; " + errMsg
-		}
-		return note
-	}
+	// The attempt journal now travels in the log row's dedicated Attempts
+	// field (see p.log): folding it into a 2xx row's Error column made served
+	// requests render/filter as errors in the dashboard. Skipped/rotated
+	// attempts still write no log row of their own — the terminal row for the
+	// request (200 or exhausted) is the only trace, and it carries the journal
+	// as attempts rather than as error text.
 
 	// cancelAttempt releases the current iteration's attempt context. Declared
 	// OUTSIDE the loop as a no-op and re-armed per iteration: early continues
@@ -638,7 +638,7 @@ attemptLoop:
 			journal("%s: bad base_url (%v)", logID, err)
 			if plan == nil {
 				writeError(w, http.StatusBadGateway, "failed to build upstream request", "gateway_error")
-				p.log(info.Model, logID, endpoint, http.StatusBadGateway, 0, err.Error(), nil, nil, nil, upstreamURL, string(body), "", "")
+				p.log(info.Model, logID, endpoint, http.StatusBadGateway, 0, err.Error(), nil, nil, nil, upstreamURL, string(body), "", "", "")
 				return
 			}
 			triedProviders[upstream.ID] = true
@@ -720,7 +720,7 @@ attemptLoop:
 			// endpoint itself is unreachable and every key would fail identically.
 			if plan == nil && egress.proxyID == "" {
 				writeError(w, http.StatusBadGateway, "upstream request failed", "gateway_error")
-				p.log(info.Model, logID, endpoint, http.StatusBadGateway, time.Since(start), err.Error(), nil, nil, nil, upstreamURL, string(body), "", "")
+				p.log(info.Model, logID, endpoint, http.StatusBadGateway, time.Since(start), err.Error(), nil, nil, nil, upstreamURL, string(body), "", "", "")
 				return
 			}
 			if egress.proxyID == "" {
@@ -730,17 +730,23 @@ attemptLoop:
 			continue
 		}
 
-		// Reactive smart-mode heal ladder (chat.completions only). All four heal
+		// Reactive smart-mode heal ladder (chat-shaped bodies only). All four heal
 		// classes are request-shape quirks of chat-completions bodies:
 		// embeddings/completions/legacy endpoints have no max_tokens-family or
 		// tools fields, and native /v1/responses uses different field names
 		// entirely — peeking those error bodies against chat-shaped matchers
-		// can only produce false positives. Each heal fires at most once per
-		// attempt and redispatches on the same account/URL, so one attempt
-		// costs at most 5 upstream dispatches (1 + 4 heals) in the worst case
-		// where every heal matches but none fully fixes the request.
+		// can only produce false positives. A TRANSLATED /v1/responses request
+		// is chat-shaped by the time it reaches the upstream (ResponsesToChatRequest
+		// already rewrote it), so its rejections speak chat field names and the
+		// ladder applies to it exactly like a native chat request; the native
+		// passthrough (nativeThisAttempt) is the one /v1/responses form that must
+		// stay out. Each heal fires at most once per attempt and redispatches on
+		// the same account/URL, so one attempt costs at most 5 upstream dispatches
+		// (1 + 4 heals) in the worst case where every heal matches but none fully
+		// fixes the request.
 		var healNote, healURL string
-		if endpoint == registry.EndpointChatCompletions {
+		if endpoint == registry.EndpointChatCompletions ||
+			(endpoint == registry.EndpointResponses && !nativeThisAttempt) {
 			// Heal redispatches must be bounded even on the streaming path, where
 			// attemptCtx is the unbounded client context: a hung heal redispatch
 			// otherwise holds the handler (and its socket) until the client
@@ -881,7 +887,7 @@ attemptLoop:
 			journal("%s: does not support %s (404)", logID, endpoint)
 			if plan == nil {
 				writeError(w, resp.StatusCode, fmt.Sprintf("provider does not support %s", endpoint), "invalid_request_error")
-				p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), "unsupported endpoint", nil, nil, nil, upstreamURL, string(body), "", "")
+				p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), "unsupported endpoint", nil, nil, nil, upstreamURL, string(body), "", "", "")
 				return
 			}
 			triedProviders[upstream.ID] = true
@@ -898,7 +904,7 @@ attemptLoop:
 			copyContentHeaders(w, resp)
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(bodyBytes)
-			p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), strings.TrimSpace(string(bodyBytes)), nil, nil, nil, logURL, string(body), string(bodyBytes), "")
+			p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), strings.TrimSpace(string(bodyBytes)), nil, nil, nil, logURL, string(body), string(bodyBytes), "", "")
 			return
 		}
 
@@ -910,7 +916,7 @@ attemptLoop:
 			copyContentHeaders(w, resp)
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(bodyBytes)
-			p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), strings.TrimSpace(string(bodyBytes)), nil, nil, nil, logURL, string(body), string(bodyBytes), "")
+			p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), strings.TrimSpace(string(bodyBytes)), nil, nil, nil, logURL, string(body), string(bodyBytes), "", "")
 			return
 		}
 
@@ -922,7 +928,12 @@ attemptLoop:
 			// retryable error was already rotated — we only reach here on a 2xx and
 			// can safely commit the client response headers.
 			translateStream := format == StreamFormatResponses
-			promptTokens, completionTokens, cachedTokens, streamErr := p.streamResponse(w, resp, format, translateStream, r.Context())
+			// Upstream chunks are Responses-shaped only on the native passthrough;
+			// on the translate path they arrive chat-shaped even though we emit
+			// responses events, so usage extraction must be told which parser
+			// applies (see streamResponse's usageResponses).
+			usageResponses := translateResponses && nativeThisAttempt
+			promptTokens, completionTokens, cachedTokens, streamErr := p.streamResponse(w, resp, format, translateStream, usageResponses, r.Context())
 			errMsg := ""
 			if streamErr != nil {
 				// The stream died after a 2xx. Distinguish WHO killed it: a client
@@ -948,11 +959,21 @@ attemptLoop:
 					p.registry.Health().RecordSoftFailure(upstream.ID)
 					errMsg = streamErr.Error()
 				default:
-					p.registry.Health().RecordAccountFailure(upstream.ID, account.ID)
+					// A death this far into a 2xx stream through a PINNED proxy is a
+					// dropped tunnel, not a burned key: the proxy already proved it can
+					// forward (the headers made it through), so the fault lives on the
+					// proxy path. Book the proxy so sibling keys pinned to it skip
+					// without dialing; burning the API key would cool a healthy key
+					// for a fault it didn't cause.
+					if egress.proxyID != "" {
+						p.registry.Health().RecordProxyFailure(egress.proxyID)
+					} else {
+						p.registry.Health().RecordAccountFailure(upstream.ID, account.ID)
+					}
 					errMsg = streamErr.Error()
 				}
 			}
-			p.log(info.Model, logID, endpoint, 200, time.Since(start), withAttempts(errMsg), promptTokens, completionTokens, cachedTokens, logURL, string(body), "", healNote)
+			p.log(info.Model, logID, endpoint, 200, time.Since(start), errMsg, promptTokens, completionTokens, cachedTokens, logURL, string(body), "", healNote, journalText())
 			return
 		}
 
@@ -979,9 +1000,16 @@ attemptLoop:
 				slog.Info("client aborted mid-body", "provider", logID)
 				return
 			}
-			// Account-scoped dispatch failure: rotate to another key/member
-			// exactly like a retryable status would.
-			p.registry.Health().RecordAccountFailure(upstream.ID, account.ID)
+			// A body that dies mid-read through a PINNED proxy is a dropped tunnel
+			// (the headers already came through it) — it implicates the proxy path,
+			// not the key, so cool the proxy entry; on a direct dial it remains an
+			// account-scoped failure: rotate to another key/member exactly like a
+			// retryable status would.
+			if egress.proxyID != "" {
+				p.registry.Health().RecordProxyFailure(egress.proxyID)
+			} else {
+				p.registry.Health().RecordAccountFailure(upstream.ID, account.ID)
+			}
 			journal("%s: body read error: %v", logID, readErr)
 			slog.Warn("upstream body read failed", "provider", logID, "err", readErr)
 			cancelAttempt()
@@ -1001,15 +1029,24 @@ attemptLoop:
 		}
 
 		var promptTokens, completionTokens, cachedTokens *int
+		// The usage extractor follows the BODY shape, not whether we
+		// translated: a translated attempt reads usage back from the
+		// responses-shaped body it just produced, a native /v1/responses
+		// passthrough reads it from the raw responses-shaped upstream body,
+		// and everything else is chat-shaped. (Previously the native
+		// passthrough fell into the chat extractor and silently lost the
+		// counts — input_tokens is not prompt_tokens.)
 		if translateResponses && !nativeThisAttempt {
 			translated, err := ChatToResponsesResponse(respBody, info.Model)
 			if err != nil {
 				slog.Error("chat->responses translation failed", "err", err)
 				writeError(w, http.StatusInternalServerError, "responses translation failed", "gateway_error")
-				p.log(info.Model, logID, endpoint, 500, time.Since(start), err.Error(), nil, nil, nil, logURL, string(body), string(respBody), healNote)
+				p.log(info.Model, logID, endpoint, 500, time.Since(start), err.Error(), nil, nil, nil, logURL, string(body), string(respBody), healNote, "")
 				return
 			}
 			respBody = translated
+			promptTokens, completionTokens, cachedTokens = extractResponsesUsage(respBody)
+		} else if translateResponses {
 			promptTokens, completionTokens, cachedTokens = extractResponsesUsage(respBody)
 		} else {
 			promptTokens, completionTokens, cachedTokens = extractChatUsage(respBody)
@@ -1021,7 +1058,7 @@ attemptLoop:
 		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(respBody)
-		p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), withAttempts(""), promptTokens, completionTokens, cachedTokens, logURL, string(body), string(respBody), healNote)
+		p.log(info.Model, logID, endpoint, resp.StatusCode, time.Since(start), "", promptTokens, completionTokens, cachedTokens, logURL, string(body), string(respBody), healNote, journalText())
 		return
 	}
 
@@ -1042,8 +1079,8 @@ attemptLoop:
 			writeUpstreamError(w, lastFailStatus)
 		}
 		p.log(info.Model, lastFailLogID, endpoint, lastFailStatus, 0,
-			fmt.Sprintf("all accounts exhausted, last status %d; attempts: %s", lastFailStatus, journalText()),
-			nil, nil, nil, "", string(info.Raw), "", "")
+			fmt.Sprintf("all accounts exhausted, last status %d", lastFailStatus),
+			nil, nil, nil, "", string(info.Raw), "", "", journalText())
 		return
 	}
 	// Nothing ever got an HTTP response (all transport failures, skips, or
@@ -1052,8 +1089,8 @@ attemptLoop:
 	// state the gateway itself booked).
 	writeError(w, http.StatusBadGateway, "all upstreams failed", "gateway_error")
 	p.log(info.Model, "", endpoint, http.StatusBadGateway, 0,
-		"all upstreams failed: "+journalText(),
-		nil, nil, nil, "", string(info.Raw), "", "")
+		"all upstreams failed",
+		nil, nil, nil, "", string(info.Raw), "", "", journalText())
 }
 
 func upstreamPathFor(endpoint string, nativeResponses bool) string {
@@ -1157,7 +1194,7 @@ func spliceModel(body []byte, model string) ([]byte, bool) {
 	return nil, false
 }
 
-func (p *Proxy) log(modelIn, providerID, endpoint string, status int, latency time.Duration, errMsg string, pt, ct, cached *int, upstreamURL string, reqPayload string, respSnippet string, healNote string) {
+func (p *Proxy) log(modelIn, providerID, endpoint string, status int, latency time.Duration, errMsg string, pt, ct, cached *int, upstreamURL string, reqPayload string, respSnippet string, healNote string, attempts string) {
 	// Truncate payloads to avoid storing megabytes per log entry. errMsg gets the
 	// same cap: upstream errors embed full JSON bodies that can dwarf a payload.
 	if len(reqPayload) > maxLogPayload {
@@ -1184,10 +1221,24 @@ func (p *Proxy) log(modelIn, providerID, endpoint string, status int, latency ti
 		RequestPayload:   reqPayload,
 		ResponseSnippet:  respSnippet,
 		HealNote:         healNote,
+		Attempts:         attempts,
 	}
 	// Async to avoid blocking the response path. Tracked on logWG so WaitLogs
 	// can drain in-flight writes before the store closes (tests, shutdown).
+	//
+	// Add happens under logsMu and only while logsClosed is still unset: a
+	// row racing a concurrent CloseLogs must either be counted before its Wait
+	// starts or be dropped. An Add that slips in beside Wait panics the
+	// process (see the logsClosed field comment), and after CloseLogs the
+	// store may already be closed, so dropping the row is the correct outcome.
+	p.logsMu.Lock()
+	if p.logsClosed {
+		p.logsMu.Unlock()
+		slog.Debug("dropping request log row after CloseLogs")
+		return
+	}
 	p.logWG.Add(1)
+	p.logsMu.Unlock()
 	go func() {
 		defer p.logWG.Done()
 		// This write happens after the response is already on the wire, so a panic
@@ -1209,6 +1260,19 @@ func (p *Proxy) log(modelIn, providerID, endpoint string, status int, latency ti
 // background SQLite write can't race t.TempDir cleanup; a future graceful
 // shutdown can use it before closing the store too.
 func (p *Proxy) WaitLogs() { p.logWG.Wait() }
+
+// CloseLogs is the shutdown counterpart of WaitLogs: it marks the logger
+// closed under the mutex and only THEN waits. A forced srv.Close() releases
+// in-flight handlers, whose deferred p.log calls race straight into this
+// function — without the closed flag those Adds could interleave with the
+// Wait below and panic unrecoverably (sync: WaitGroup misuse). After the
+// flag is set, any racing p.log drops its row instead (see p.log).
+func (p *Proxy) CloseLogs() {
+	p.logsMu.Lock()
+	p.logsClosed = true
+	p.logWG.Wait()
+	p.logsMu.Unlock()
+}
 
 // attemptBackoff returns the inter-attempt delay before the Nth rotation:
 // exponential in the attempt number (base×2ⁿ⁻¹, capped) with ±25% jitter so
@@ -1283,21 +1347,30 @@ func copyContentHeaders(w http.ResponseWriter, resp *http.Response) {
 
 // --- usage extraction ---
 
+// decodeCount converts a token count that some upstreams emit as a JSON
+// float (123.0) rather than an integer. json.Unmarshal refuses to decode
+// 123.0 into an int field, and it fails the WHOLE body — so a single float
+// count silently dropped every token number for that provider. float64
+// accepts both 123 and 123.0; the value is a whole token count by
+// definition, so truncation never loses information.
+func decodeCount(f float64) int { return int(f) }
+
 func extractChatUsage(body []byte) (prompt, completion, cached *int) {
+	// Counts decode as float64 (not int) for the reason on decodeCount.
 	var v struct {
 		Usage struct {
-			PromptTokens        int `json:"prompt_tokens"`
-			CompletionTokens    int `json:"completion_tokens"`
+			PromptTokens        float64 `json:"prompt_tokens"`
+			CompletionTokens    float64 `json:"completion_tokens"`
 			PromptTokensDetails *struct {
-				CachedTokens int `json:"cached_tokens"`
+				CachedTokens float64 `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
 	}
 	if json.Unmarshal(body, &v) == nil && (v.Usage.PromptTokens > 0 || v.Usage.CompletionTokens > 0) {
-		p := v.Usage.PromptTokens
-		c := v.Usage.CompletionTokens
+		p := decodeCount(v.Usage.PromptTokens)
+		c := decodeCount(v.Usage.CompletionTokens)
 		if d := v.Usage.PromptTokensDetails; d != nil && d.CachedTokens > 0 {
-			ct := d.CachedTokens
+			ct := decodeCount(d.CachedTokens)
 			cached = &ct
 		}
 		return &p, &c, cached
@@ -1306,20 +1379,21 @@ func extractChatUsage(body []byte) (prompt, completion, cached *int) {
 }
 
 func extractResponsesUsage(body []byte) (prompt, completion, cached *int) {
+	// Counts decode as float64 (not int) for the reason on decodeCount.
 	var v struct {
 		Usage struct {
-			InputTokens        int `json:"input_tokens"`
-			OutputTokens       int `json:"output_tokens"`
+			InputTokens        float64 `json:"input_tokens"`
+			OutputTokens       float64 `json:"output_tokens"`
 			InputTokensDetails *struct {
-				CachedTokens int `json:"cached_tokens"`
+				CachedTokens float64 `json:"cached_tokens"`
 			} `json:"input_tokens_details"`
 		} `json:"usage"`
 	}
 	if json.Unmarshal(body, &v) == nil && (v.Usage.InputTokens > 0 || v.Usage.OutputTokens > 0) {
-		p := v.Usage.InputTokens
-		c := v.Usage.OutputTokens
+		p := decodeCount(v.Usage.InputTokens)
+		c := decodeCount(v.Usage.OutputTokens)
 		if d := v.Usage.InputTokensDetails; d != nil && d.CachedTokens > 0 {
-			ct := d.CachedTokens
+			ct := decodeCount(d.CachedTokens)
 			cached = &ct
 		}
 		return &p, &c, cached

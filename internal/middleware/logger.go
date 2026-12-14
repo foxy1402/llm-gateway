@@ -29,6 +29,11 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 // Unwrap lets http.ResponseController reach the underlying writer (for Flusher).
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// Status exposes the recorded status so middleware further in (Recover runs
+// inside Logger) can tell whether headers were already committed. 0 means
+// WriteHeader/Write has not fired yet.
+func (w *statusWriter) Status() int { return w.status }
+
 // Logger emits one structured line per request.
 func Logger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

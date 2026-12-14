@@ -27,7 +27,7 @@ func TestStreamCapturesUsageAfterDone(t *testing.T) {
 		"data: [DONE]\n\n" +
 		"data: {\"id\":\"1\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
 	p := &Proxy{}
-	pt, ct, _, err := p.streamResponse(httptest.NewRecorder(), newSSEUpstream(body), StreamFormatChat, false, context.Background())
+	pt, ct, _, err := p.streamResponse(httptest.NewRecorder(), newSSEUpstream(body), StreamFormatChat, false, false, context.Background())
 	if err != nil {
 		t.Fatalf("stream: %v", err)
 	}
@@ -46,7 +46,7 @@ func TestStreamZeroUsageDoesNotClobber(t *testing.T) {
 		"data: {\"id\":\"1\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\n" +
 		"data: [DONE]\n\n"
 	p := &Proxy{}
-	pt, ct, _, err := p.streamResponse(httptest.NewRecorder(), newSSEUpstream(body), StreamFormatChat, false, context.Background())
+	pt, ct, _, err := p.streamResponse(httptest.NewRecorder(), newSSEUpstream(body), StreamFormatChat, false, false, context.Background())
 	if err != nil {
 		t.Fatalf("stream: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestStreamEOFWithoutDoneEmitsTerminalEvents(t *testing.T) {
 	// No [DONE], no trailing marker — the body simply ends.
 	p := &Proxy{}
 	rec := httptest.NewRecorder()
-	if _, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatResponses, true, context.Background()); err != nil {
+	if _, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatResponses, true, false, context.Background()); err != nil {
 		t.Fatalf("a clean EOF is not an error: %v", err)
 	}
 	out := rec.Body.String()
@@ -93,7 +93,7 @@ func TestStreamGeneratedToolCallIDIsStable(t *testing.T) {
 		"data: [DONE]\n\n"
 	p := &Proxy{}
 	rec := httptest.NewRecorder()
-	if _, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatResponses, true, context.Background()); err != nil {
+	if _, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatResponses, true, false, context.Background()); err != nil {
 		t.Fatalf("stream: %v", err)
 	}
 	out := rec.Body.String()
@@ -120,7 +120,7 @@ func TestStreamTolerantDoneSentinel(t *testing.T) {
 		body := "data: {\"id\":\"1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}\n\n" + sentinel
 		p := &Proxy{}
 		rec := httptest.NewRecorder()
-		pt, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatResponses, true, context.Background())
+		pt, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatResponses, true, false, context.Background())
 		if err != nil {
 			t.Fatalf("%q: %v", sentinel, err)
 		}
@@ -140,7 +140,7 @@ func TestStreamPassthroughDoneKeepsFrameBoundary(t *testing.T) {
 	body := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n"
 	p := &Proxy{}
 	rec := httptest.NewRecorder()
-	if _, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatChat, false, context.Background()); err != nil {
+	if _, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatChat, false, false, context.Background()); err != nil {
 		t.Fatalf("stream: %v", err)
 	}
 	out := rec.Body.String()
@@ -155,7 +155,7 @@ func TestStreamNilUpstreamBody(t *testing.T) {
 	upstream := &http.Response{StatusCode: 200, Header: make(http.Header)}
 	p := &Proxy{}
 	rec := httptest.NewRecorder()
-	if _, _, _, err := p.streamResponse(rec, upstream, StreamFormatChat, false, context.Background()); err != nil {
+	if _, _, _, err := p.streamResponse(rec, upstream, StreamFormatChat, false, false, context.Background()); err != nil {
 		t.Fatalf("nil body should be an empty stream, not an error: %v", err)
 	}
 	if rec.Code != http.StatusOK {
@@ -168,7 +168,7 @@ func TestStreamNilUpstreamBody(t *testing.T) {
 // garbled output.
 func TestTranslateChunkSkipsNonZeroChoiceIndex(t *testing.T) {
 	payload := []byte(`{"id":"x","model":"m","choices":[{"index":0,"delta":{"content":"FIRST"}},{"index":1,"delta":{"content":"SECOND"}}]}`)
-	events, _, _, _, _, ok := translateChatChunk(payload)
+	events, _, _, _, _, _, _, _, ok := translateChatChunk(payload)
 	if !ok {
 		t.Fatal("translation failed")
 	}
@@ -185,7 +185,7 @@ func TestTranslateChunkSkipsNonZeroChoiceIndex(t *testing.T) {
 // delta rather than vanishing.
 func TestTranslateChunkEmitsReasoningDelta(t *testing.T) {
 	payload := []byte(`{"id":"x","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}`)
-	events, _, _, _, _, ok := translateChatChunk(payload)
+	events, _, _, _, _, _, _, _, ok := translateChatChunk(payload)
 	if !ok {
 		t.Fatal("translation failed")
 	}
@@ -199,7 +199,7 @@ func TestTranslateChunkEmitsReasoningDelta(t *testing.T) {
 // would be indistinguishable from a normal answer.
 func TestTranslateChunkEmitsRefusalDelta(t *testing.T) {
 	payload := []byte(`{"id":"x","model":"m","choices":[{"index":0,"delta":{"refusal":"I can't"}}]}`)
-	events, _, _, _, _, ok := translateChatChunk(payload)
+	events, _, _, _, _, _, _, _, ok := translateChatChunk(payload)
 	if !ok {
 		t.Fatal("translation failed")
 	}
@@ -224,7 +224,7 @@ func TestStreamTerminalEventIsValidJSON(t *testing.T) {
 	body := "data: {\"id\":\"1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
 	p := &Proxy{}
 	rec := httptest.NewRecorder()
-	if _, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatResponses, true, context.Background()); err != nil {
+	if _, _, _, err := p.streamResponse(rec, newSSEUpstream(body), StreamFormatResponses, true, false, context.Background()); err != nil {
 		t.Fatalf("stream: %v", err)
 	}
 	for _, line := range strings.Split(rec.Body.String(), "\n") {

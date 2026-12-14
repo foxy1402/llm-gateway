@@ -227,7 +227,7 @@ function providerTable() {
       <td>${p.weight}</td>
       <td>${(p.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</td>
       <td>${p.responses_native ? '<span class="pill-ok">native</span>' : '<span class="muted">translated</span>'}</td>
-      <td><button class="btn sm ${p.enabled ? '' : 'ghost'}" onclick="toggleProvider(${jsq(p.id)})">${p.enabled ? 'On' : 'Off'}</button></td>
+      <td><button class="btn sm ${p.enabled ? '' : 'ghost'}" onclick="toggleProvider(event, ${jsq(p.id)})">${p.enabled ? 'On' : 'Off'}</button></td>
       <td style="white-space:nowrap;text-align:right">
         <button class="btn sm ghost" onclick="testProvider(event, ${jsq(p.id)})">Test</button>
         <button class="btn sm ghost" onclick="showProviderForm(${jsq(p.id)})">Edit</button>
@@ -237,16 +237,24 @@ function providerTable() {
 
 function trunc(s, n) { return s && s.length > n ? s.slice(0, n - 1) + '…' : s; }
 
-async function toggleProvider(id) {
+// toggleProvider flips ONLY the enabled flag via the dedicated /toggle
+// endpoint. The old PUT round-tripped the whole provider snapshot — including
+// the accounts captured at page load — so one click reverted keys edited
+// elsewhere (or in another tab) and any unrelated validation failure on the
+// stale snapshot blocked the toggle.
+async function toggleProvider(ev, id) {
+  const btn = ev && ev.target;
   const p = state.providers.find(x => x.id === id);
   if (!p) return;
   const next = !p.enabled;
+  if (btn) btn.disabled = true;
   try {
-    await api.put('/providers/' + encodeURIComponent(id), { ...p, enabled: next });
-    // Success: mutate local state so the re-render reflects reality without a
-    // full refetch round trip.
+    await api.put('/providers/' + encodeURIComponent(id) + '/toggle', { enabled: next });
+    // Success only: mutate local state so the re-render reflects reality
+    // without a full refetch round trip. Failure leaves it untouched.
     p.enabled = next;
   } catch (e) { alert('Toggle failed: ' + e.message); }
+  finally { if (btn) btn.disabled = false; }
   $('#providerTable').innerHTML = providerTable();
 }
 
@@ -282,13 +290,31 @@ function testResultMessage(res) {
   return 'OK — status ' + res.status + via + ' in ' + res.latency_ms + 'ms';
 }
 
+// formSeq guards the async form open: every open (and cancel) bumps the
+// counter, and a fetch started by an older open must not render afterwards —
+// neither over a newer form open nor over a form the user already closed.
+let formSeq = 0;
+
 async function showProviderForm(id) {
-  // The per-key egress dropdown needs the proxy pool; the Providers page never
-  // loads it, so fetch fresh on every form open (also refreshes state.proxies
-  // for the pools page). An unreachable API falls back to an empty pool —
-  // rows still render, defaults to direct, and the server validates pins.
-  try { state.proxies = await api.get('/proxies'); } catch (_) { state.proxies = state.proxies || []; }
+  const seq = ++formSeq;
+  // Refetch BOTH lists on every open. state.providers is a page-load snapshot
+  // — stale after any edit in another tab — and saving a form built from it
+  // round-trips that snapshot over the newer data. The proxy list feeds the
+  // per-key egress dropdown.
+  try {
+    const [provs, pxs] = await Promise.all([api.get('/providers'), api.get('/proxies')]);
+    if (seq !== formSeq) return;
+    state.providers = provs;
+    state.proxies = pxs;
+  } catch (e) {
+    if (seq !== formSeq) return;
+    alert('Could not load current providers/proxies: ' + e.message);
+    return;
+  }
+  // The provider may have been deleted while this page sat open; rendering a
+  // form for it and saving would silently recreate it from stale data.
   const p = id ? state.providers.find(x => x.id === id) : { id: '', display: '', base_url: '', auth_key: '', model: '', weight: 1, tags: [], enabled: true, responses_native: false, accounts: [], token_param_mode: '' };
+  if (id && !p) { alert('Provider "' + id + '" no longer exists — it may have been deleted elsewhere.'); return; }
   const accounts = (p.accounts && p.accounts.length ? p.accounts : [{ label: 'default', auth_key: p.auth_key || '', weight: 1, enabled: true }]);
   $('#providerForm').innerHTML = `
     <div class="card"><h2>${id ? 'Edit' : 'Add'} provider</h2>
@@ -386,6 +412,12 @@ function acctProxyOptions(selected) {
   for (const px of pool) {
     html += `<option value="${esc(px.id)}" ${px.id === selected ? 'selected' : ''}>${esc(px.label || px.id)}${px.enabled ? '' : ' (disabled)'}</option>`;
   }
+  // A pin that is no longer in the loaded pool (deleted entry, or a stale
+  // fetch) must still render — otherwise the select silently shows "direct"
+  // and the next Save wipes the pin.
+  if (selected && !pool.some(px => px.id === selected)) {
+    html += `<option value="${esc(selected)}" selected>${esc(selected)} (missing from pool)</option>`;
+  }
   return html;
 }
 
@@ -403,14 +435,20 @@ async function toggleAcctRow(btn) {
     paintAcctRowState(row, btn, next);
     return;
   }
+  // Optimistic flip for responsiveness, then roll the visual state back if
+  // the server refused: a failed toggle used to leave the row looking flipped.
+  paintAcctRowState(row, btn, next);
+  btn.disabled = true;
   try {
     await api.put('/providers/' + encodeURIComponent(pid) + '/accounts/' + encodeURIComponent(row.dataset.id), { enabled: next });
-    paintAcctRowState(row, btn, next);
     // Mirror into local state so a later Save of this form round-trips the value.
     const prov = (state.providers || []).find(x => x.id === pid);
     const acct = prov && (prov.accounts || []).find(x => x.id === row.dataset.id);
     if (acct) acct.enabled = next;
-  } catch (e) { alert('Toggle failed: ' + e.message); }
+  } catch (e) {
+    paintAcctRowState(row, btn, !next);
+    alert('Toggle failed: ' + e.message);
+  } finally { btn.disabled = false; }
 }
 
 function paintAcctRowState(row, btn, on) {
@@ -497,7 +535,7 @@ async function fetchUpstreamModels() {
     btn.textContent = orig;
   }
 }
-function cancelProviderForm() { $('#providerForm').innerHTML = ''; }
+function cancelProviderForm() { formSeq++; $('#providerForm').innerHTML = ''; }
 
 async function saveProvider(e, id) {
   e.preventDefault();
@@ -548,7 +586,7 @@ function comboTable() {
       <td>${esc(c.display_name)}</td>
       <td><span class="tag">${esc(c.rotation)}</span></td>
       <td class="small">${(c.members || []).map(m => `<span class="chip">${esc(memberLabel(m))}</span>`).join('')}</td>
-      <td><button class="btn sm ${c.enabled ? '' : 'ghost'}" onclick="toggleCombo(${jsq(c.id)})">${c.enabled ? 'On' : 'Off'}</button></td>
+      <td><button class="btn sm ${c.enabled ? '' : 'ghost'}" onclick="toggleCombo(event, ${jsq(c.id)})">${c.enabled ? 'On' : 'Off'}</button></td>
       <td style="white-space:nowrap;text-align:right">
         <button class="btn sm ghost" onclick="testCombo(event, ${jsq(c.id)})">Test</button>
         <button class="btn sm ghost" onclick="showComboForm(${jsq(c.id)})">Edit</button>
@@ -556,14 +594,20 @@ function comboTable() {
       </td></tr>`).join('') + `</tbody></table>`;
 }
 
-async function toggleCombo(id) {
+// toggleCombo mirrors toggleProvider: dedicated /toggle endpoint, never the
+// stale full member snapshot (which could re-validate against data changed
+// since page load and block the click, or revert member edits made elsewhere).
+async function toggleCombo(ev, id) {
+  const btn = ev && ev.target;
   const c = state.combos.find(x => x.id === id);
   if (!c) return;
-  const next = { ...c, enabled: !c.enabled };
+  const next = !c.enabled;
+  if (btn) btn.disabled = true;
   try {
-    await api.put('/combos/' + encodeURIComponent(id), next);
-    state.combos = await api.get('/combos');
+    await api.put('/combos/' + encodeURIComponent(id) + '/toggle', { enabled: next });
+    c.enabled = next;
   } catch (e) { alert('Toggle failed: ' + e.message); }
+  finally { if (btn) btn.disabled = false; }
   $('#comboTable').innerHTML = comboTable();
 }
 
@@ -858,6 +902,13 @@ async function saveProxy(e, id) {
 async function toggleProxy(id) {
   const p = (state.proxies || []).find(x => x.id === id);
   if (!p) return;
+  if (p.enabled) {
+    // Disabling strands every key pinned to the entry (they get skipped at
+    // dispatch until it is re-enabled), so confirm and say how many that is.
+    const pinned = (state.providers || []).reduce(
+      (n, pr) => n + (pr.accounts || []).filter(a => a.proxy_id === id).length, 0);
+    if (!confirm('Disable proxy "' + id + '"? ' + pinned + ' API key' + (pinned === 1 ? ' is' : 's are') + ' pinned to it and will be skipped at dispatch until it is re-enabled.')) return;
+  }
   try {
     await api.put('/proxies/' + encodeURIComponent(id), { label: p.label, url: p.url, enabled: !p.enabled });
     p.enabled = !p.enabled;
@@ -962,7 +1013,7 @@ function renderLogTable(data) {
       <td class="mono small">${esc(l.model_in)}</td>
       <td class="mono small">${esc(l.provider_used)}</td>
       <td class="small muted">${esc(l.endpoint)}</td>
-      <td><span class="badge ${l.status < 400 ? 'ok' : 'err'}">${l.status}</span>${l.error ? ' <span class="small pill-bad" title="' + esc(l.error) + '">!</span>' : ''}${l.heal_note ? ' <span class="small pill-warn" title="' + esc(l.heal_note) + '">heal</span>' : ''}</td>
+      <td><span class="badge ${l.status < 400 ? 'ok' : 'err'}">${l.status}</span>${l.error ? ' <span class="small pill-bad" title="' + esc(l.error) + '">!</span>' : ''}${l.heal_note ? ' <span class="small pill-warn" title="' + esc(l.heal_note) + '">heal</span>' : ''}${l.status >= 200 && l.status < 300 && l.attempts ? ' <span class="small pill-warn" title="attempts: ' + esc(l.attempts) + '">⟳</span>' : ''}</td>
       <td class="small">${fmtNum(l.prompt_tokens)}/${fmtNum(l.completion_tokens)}</td>
       <td class="small">${fmtNum(l.cached_tokens)}</td>
       <td class="small">${fmtTps(l.completion_tokens, l.latency_ms)}</td>
@@ -1141,6 +1192,7 @@ async function showLogDetail(row) {
         <pre class="log-detail-code">${esc(detail.upstream_url || '—')}</pre>
       </div>
       ${detail.heal_note ? `<div class="log-detail-section"><div class="log-detail-label" style="color:var(--warn,#e0a83a)">Smart heal</div><pre class="log-detail-code">${esc(detail.heal_note)}</pre></div>` : ''}
+      ${detail.attempts ? `<div class="log-detail-section"><div class="log-detail-label">Attempts</div><pre class="log-detail-code">${esc(detail.attempts)}</pre></div>` : ''}
       <div class="log-detail-section">
         <div class="log-detail-label">Request Payload</div>
         <pre class="log-detail-code">${fmtJson(detail.request_payload)}</pre>

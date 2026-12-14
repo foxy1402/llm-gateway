@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	crand "crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -70,6 +71,7 @@ func Mount(mux *http.ServeMux, d *Deps) {
 	mux.Handle("PUT /dashboard/api/providers/{id}", withAuth(http.HandlerFunc(api.updateProvider)))
 	mux.Handle("DELETE /dashboard/api/providers/{id}", withAuth(http.HandlerFunc(api.deleteProvider)))
 	mux.Handle("POST /dashboard/api/providers/{id}/test", withAuth(http.HandlerFunc(api.testProvider)))
+	mux.Handle("PUT /dashboard/api/providers/{id}/toggle", withAuth(http.HandlerFunc(api.toggleProvider)))
 	mux.Handle("POST /dashboard/api/models/list", withAuth(http.HandlerFunc(api.listUpstreamModels)))
 
 	// Multi-account + model pool management.
@@ -91,6 +93,7 @@ func Mount(mux *http.ServeMux, d *Deps) {
 	mux.Handle("PUT /dashboard/api/combos/{id}", withAuth(http.HandlerFunc(api.updateCombo)))
 	mux.Handle("DELETE /dashboard/api/combos/{id}", withAuth(http.HandlerFunc(api.deleteCombo)))
 	mux.Handle("POST /dashboard/api/combos/{id}/test", withAuth(http.HandlerFunc(api.testCombo)))
+	mux.Handle("PUT /dashboard/api/combos/{id}/toggle", withAuth(http.HandlerFunc(api.toggleCombo)))
 
 	mux.Handle("GET /dashboard/api/logs", withAuth(http.HandlerFunc(api.listLogs)))
 	mux.Handle("GET /dashboard/api/logs/chart", withAuth(http.HandlerFunc(api.logsChart)))
@@ -287,6 +290,14 @@ func (api *apiHandlers) createProvider(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	// Account pins are part of the client's payload, so a bad one is a request
+	// error, not a server fault: answer 400 here instead of letting saveProvider
+	// surface its internal check as a 500 (that check stays as a backstop for
+	// the synthesized default-account path).
+	if err := api.validateAccountProxies(p.Accounts); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if err := api.saveProvider(p); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -377,6 +388,11 @@ func (api *apiHandlers) updateProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := validateTokenParamModes(p); err != "" {
 		writeErr(w, 400, err)
+		return
+	}
+	// Same as create: a bad account pin is a 400, not saveProvider's 500.
+	if err := api.validateAccountProxies(p.Accounts); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	if err := api.saveProvider(p); err != nil {
@@ -547,6 +563,40 @@ func (api *apiHandlers) deleteProvider(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"status": "deleted"})
 }
 
+// toggleProvider flips ONLY the enabled flag of one provider via a dedicated
+// single-column store call. The one-click toggle previously PUT the full
+// provider snapshot back: any unrelated validation failure on that snapshot
+// (bad base_url, stale model, a sibling account's proxy pin) blocked the toggle,
+// and the page-load snapshot round-tripped over keys edited elsewhere. This
+// path validates nothing but the flag itself.
+func (api *apiHandlers) toggleProvider(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if api.d.Reg.GetProvider(id) == nil {
+		writeErr(w, 404, "not found")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	// Pointer + nil check: a plain bool would treat an omitted field as false
+	// and silently disable the provider.
+	if err := decodeJSON(r, &req); err != nil || req.Enabled == nil {
+		writeErr(w, 400, `body must be {"enabled":bool}`)
+		return
+	}
+	found, err := api.d.Store.SetProviderEnabled(id, *req.Enabled)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "not found")
+		return
+	}
+	api.reload()
+	writeJSON(w, 200, map[string]string{"status": "updated"})
+}
+
 // testBody builds the probe request sent through the proxy pipeline. Marshalled,
 // never concatenated: a provider/combo id containing a quote used to inject
 // arbitrary keys into this JSON (including "stream" and a larger "max_tokens",
@@ -583,6 +633,35 @@ func (api *apiHandlers) testCombo(w http.ResponseWriter, r *http.Request) {
 	}
 	res := api.runTest(testBody(id), registry.EndpointChatCompletions)
 	writeJSON(w, 200, res)
+}
+
+// toggleCombo is the combo twin of toggleProvider: flip only the enabled flag,
+// never the full member list (which the registry may validate against data
+// that changed since the page loaded).
+func (api *apiHandlers) toggleCombo(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if api.d.Reg.GetCombo(id) == nil {
+		writeErr(w, 404, "not found")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.Enabled == nil {
+		writeErr(w, 400, `body must be {"enabled":bool}`)
+		return
+	}
+	found, err := api.d.Store.SetComboEnabled(id, *req.Enabled)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "not found")
+		return
+	}
+	api.reload()
+	writeJSON(w, 200, map[string]string{"status": "updated"})
 }
 
 type testResult struct {
@@ -637,7 +716,7 @@ func (api *apiHandlers) listUpstreamModels(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 400, err.Error())
 		return
 	}
-	ids, err := fetchModelIDs(req.BaseURL, req.AuthKey)
+	ids, err := fetchModelIDs(req.BaseURL, req.AuthKey, api.d.Env.AllowPrivateBaseURL)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -647,7 +726,14 @@ func (api *apiHandlers) listUpstreamModels(w http.ResponseWriter, r *http.Reques
 
 // fetchModelIDs GETs {baseURL}/models and returns the sorted model IDs.
 // Shared by the ad-hoc models/list endpoint and the provider-pool fetcher.
-func fetchModelIDs(baseURL, authKey string) ([]string, error) {
+//
+// ValidateBaseURL only ever sees the FIRST URL: the default http.Client then
+// follows redirects silently, so an upstream answering 302 to a private
+// address turned the SSRF guard into a one-time check. CheckRedirect re-runs
+// the same rule on scheme://host of every hop (the dial target — path and
+// query are irrelevant) and errors to stop the chain; the hop cap bounds
+// redirect loops the validator cannot catch.
+func fetchModelIDs(baseURL, authKey string, allowPrivate bool) ([]string, error) {
 	url := proxy.BuildUpstreamURL(baseURL, "/models")
 	httpReq, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
@@ -657,14 +743,28 @@ func fetchModelIDs(baseURL, authKey string) ([]string, error) {
 		httpReq.Header.Set("Authorization", "Bearer "+authKey)
 	}
 	httpReq.Header.Set("Accept", "application/json")
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			if err := proxy.ValidateBaseURL(req.URL.Scheme+"://"+req.URL.Host, allowPrivate); err != nil {
+				return fmt.Errorf("redirect to %s rejected: %w", req.URL.Scheme+"://"+req.URL.Host, err)
+			}
+			return nil
+		},
+	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("upstream unreachable: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		// 512 bytes is plenty to identify the failure without turning the error
+		// (surfaced verbatim to the dashboard user) into a 4 KiB echo of an
+		// attacker-controlled upstream body.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("upstream returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var parsed struct {
@@ -753,6 +853,24 @@ func (api *apiHandlers) addAccount(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, map[string]string{"status": "added"})
 }
 
+// accountPayload wraps config.Account for JSON decoding on the bulk write
+// path: "enabled" must decode through a *bool so an OMITTED field defaults to
+// true. Decoding straight into config.Account maps missing to Go's zero value
+// (false), silently disabling every key in the round-tripped pool. The outer
+// field sits at a shallower depth than the promoted config.Account.Enabled, so
+// encoding/json resolves the duplicate name in its favor.
+type accountPayload struct {
+	config.Account
+	Enabled *bool `json:"enabled"`
+}
+
+// toAccount merges the wrapper back into a storable account.
+func (a accountPayload) toAccount() config.Account {
+	out := a.Account
+	out.Enabled = a.Enabled == nil || *a.Enabled
+	return out
+}
+
 // replaceAccounts swaps the entire account pool (used by the UI save).
 func (api *apiHandlers) replaceAccounts(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("id")
@@ -766,7 +884,7 @@ func (api *apiHandlers) replaceAccounts(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Accounts []config.Account `json:"accounts"`
+		Accounts []accountPayload `json:"accounts"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON")
@@ -774,17 +892,25 @@ func (api *apiHandlers) replaceAccounts(w http.ResponseWriter, r *http.Request) 
 	}
 	out := make([]config.Account, 0, len(req.Accounts))
 	for _, a := range req.Accounts {
-		if a.AuthKey == "" {
+		acct := a.toAccount()
+		if acct.AuthKey == "" {
 			continue
 		}
-		if a.ID == "" {
-			a.ID = pid + ":" + shortID()
+		if acct.ID == "" {
+			acct.ID = pid + ":" + shortID()
 		}
-		a.ProviderID = pid
-		if a.Weight < 1 {
-			a.Weight = 1
+		acct.ProviderID = pid
+		if acct.Weight < 1 {
+			acct.Weight = 1
 		}
-		out = append(out, a)
+		// Same guard as every other account write path: a typo'd mode is stored
+		// but never matched by smart rotation, so the key silently keeps the
+		// provider default forever.
+		if !proxy.ValidTokenParamMode(acct.TokenParamMode) {
+			writeErr(w, 400, fmt.Sprintf("invalid token_param_mode %q on account %q: must be \"\", \"max_tokens\", or \"max_completion_tokens\"", acct.TokenParamMode, acct.Label))
+			return
+		}
+		out = append(out, acct)
 	}
 	if err := api.validateAccountProxies(out); err != nil {
 		writeErr(w, 400, err.Error())
@@ -801,18 +927,15 @@ func (api *apiHandlers) replaceAccounts(w http.ResponseWriter, r *http.Request) 
 // updateAccount flips one saved account's enabled flag and/or egress pin in one
 // click, without going through the full provider form — the quick per-key
 // Disable button. Omitted fields leave the account untouched.
+//
+// The write goes through Store.UpdateAccountFields (a single-row UPDATE)
+// instead of the old GetProvider → mutate → ReplaceAccounts cycle: two
+// concurrent toggles each wrote back the account list as THEY read it, losing
+// each other's change or resurrecting a key deleted in between, and a stale
+// pin on an unrelated sibling account blocked this account's toggle.
 func (api *apiHandlers) updateAccount(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("id")
 	acctID := r.PathValue("acctId")
-	p, err := api.d.Store.GetProvider(pid)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if p == nil {
-		writeErr(w, 404, "provider not found")
-		return
-	}
 	var req struct {
 		Enabled *bool   `json:"enabled"`
 		ProxyID *string `json:"proxy_id"`
@@ -821,29 +944,32 @@ func (api *apiHandlers) updateAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON")
 		return
 	}
-	found := false
-	for i, a := range p.Accounts {
-		if a.ID != acctID {
-			continue
+	// UpdateAccountFields errors on a no-op update, so answer the empty body
+	// cleanly instead of surfacing that as a 500.
+	if req.Enabled == nil && req.ProxyID == nil {
+		writeErr(w, 400, "nothing to update: set enabled and/or proxy_id")
+		return
+	}
+	var proxyID *string
+	if req.ProxyID != nil {
+		pin := strings.TrimSpace(*req.ProxyID)
+		proxyID = &pin
+		// Only THIS account's pin is validated: a stale sibling pin must not
+		// block the toggle (the whole-pool check stays on the bulk write paths).
+		if pin != "" {
+			if _, ok := api.d.Reg.ProxyByID(pin); !ok {
+				writeErr(w, 400, fmt.Sprintf("account %q pins proxy %q which is not in the proxy pool", acctID, pin))
+				return
+			}
 		}
-		found = true
-		if req.Enabled != nil {
-			p.Accounts[i].Enabled = *req.Enabled
-		}
-		if req.ProxyID != nil {
-			p.Accounts[i].ProxyID = strings.TrimSpace(*req.ProxyID)
-		}
+	}
+	found, err := api.d.Store.UpdateAccountFields(pid, acctID, req.Enabled, proxyID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
 	}
 	if !found {
 		writeErr(w, 404, "account not found")
-		return
-	}
-	if err := api.validateAccountProxies(p.Accounts); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if err := api.d.Store.ReplaceAccounts(pid, p.Accounts); err != nil {
-		writeErr(w, 500, err.Error())
 		return
 	}
 	api.reload()
@@ -911,7 +1037,7 @@ func (api *apiHandlers) fetchProviderModels(w http.ResponseWriter, r *http.Reque
 			break
 		}
 	}
-	ids, err := fetchModelIDs(p.BaseURL, auth)
+	ids, err := fetchModelIDs(p.BaseURL, auth, api.d.Env.AllowPrivateBaseURL)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -1377,7 +1503,10 @@ func (api *apiHandlers) importSQL(w http.ResponseWriter, r *http.Request) {
 	}
 	// Self-heal legacy v1 dumps: synthesize default accounts/model entries where the
 	// dump only carried providers.auth_key/model (it predates the account pool).
-	if err := api.d.Store.FinalizeImport(r.Context()); err != nil {
+	// ImportSQL has ALREADY committed at this point, so the request context must
+	// not be able to cancel the finalize: a client disconnect mid-import used to
+	// leave the DB replaced but the registry stale, while reporting failure.
+	if err := api.d.Store.FinalizeImport(context.Background()); err != nil {
 		writeErr(w, 500, "finalize import: "+err.Error())
 		return
 	}
@@ -1478,6 +1607,11 @@ func serveSPA(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "assets unavailable", 500)
 		return
 	}
+	// Revalidate static assets on every load: browsers cached index.html/app.js
+	// across upgrades, so a stale SPA kept calling endpoints of an older server
+	// long after the binary changed. no-cache (not no-store) still allows the
+	// cache to serve the asset once the server confirms it is unchanged.
+	w.Header().Set("Cache-Control", "no-cache")
 	path := strings.TrimPrefix(r.URL.Path, "/dashboard")
 	if path == "" || path == "/" {
 		path = "index.html"

@@ -22,19 +22,33 @@ const exportHeader = "-- LLM Gateway Export"
 // plaintext (a backup would be useless without them): treat the file as
 // credential material.
 func (s *Store) ExportSQL() (string, error) {
-	provs, err := s.ListProviders()
+	// Every read below runs inside ONE transaction. On the pooled handle each
+	// SELECT saw its own snapshot, so a dashboard write landing between the
+	// providers read and the accounts read (delete provider, delete account,
+	// ...) produced a dump that still INSERTed the now-orphaned
+	// provider_accounts rows — and the whole import then failed on the foreign
+	// key. A single transaction pins all reads to one snapshot. The content is
+	// read-only, so the commit at the end is a no-op formality; the deferred
+	// rollback keeps the pattern uniform with the other transactional methods
+	// (and is a harmless no-op once committed).
+	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
 	}
-	combos, err := s.ListCombos()
+	defer tx.Rollback()
+	provs, err := s.listProviders(tx)
 	if err != nil {
 		return "", err
 	}
-	settings, err := s.AllSettings()
+	combos, err := s.listCombos(tx)
 	if err != nil {
 		return "", err
 	}
-	proxies, err := s.ListProxies()
+	settings, err := s.allSettings(tx)
+	if err != nil {
+		return "", err
+	}
+	proxies, err := s.listProxies(tx)
 	if err != nil {
 		return "", err
 	}
@@ -188,6 +202,9 @@ func (s *Store) ExportSQL() (string, error) {
 	}
 
 	b.WriteString("COMMIT;\n")
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
 	return b.String(), nil
 }
 

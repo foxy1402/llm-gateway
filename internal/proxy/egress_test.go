@@ -458,16 +458,18 @@ func TestPinnedProxyDeadSkipsKey(t *testing.T) {
 		}
 	}
 	// The journal must name the pin so the dashboard row explains the skip.
-	// Query by ErrorsOnly only: provider_used stores "p[label]" (logID), so an
-	// exact ProviderID="p" filter would miss every row.
+	// No ErrorsOnly filter: the request SUCCEEDED, and with the journal now in
+	// the Attempts field the 200 row's Error is empty, so an error-only query
+	// would hide the very row under test. provider_used stores "p[label]"
+	// (logID), so an exact ProviderID="p" filter would also miss it.
 	px.WaitLogs()
-	rows, err := st.QueryLogs(config.LogFilter{ErrorsOnly: true, Limit: 10})
+	rows, err := st.QueryLogs(config.LogFilter{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
 	found := false
 	for _, row := range rows {
-		if strings.Contains(row.Error, "pinned proxy") {
+		if strings.Contains(row.Attempts, "pinned proxy") {
 			found = true
 		}
 	}
@@ -517,7 +519,7 @@ func TestAllKeysPinnedToDeadProxyFailsExplicitly(t *testing.T) {
 	}
 	found := false
 	for _, row := range rows {
-		if strings.Contains(row.Error, "pinned proxy") {
+		if strings.Contains(row.Attempts, "pinned proxy") {
 			found = true
 		}
 	}

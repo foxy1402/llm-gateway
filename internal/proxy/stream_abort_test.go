@@ -196,7 +196,7 @@ func TestStreamStopsAtDoneSentinel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	_, _, _, err := p.streamResponse(rec, upstream, StreamFormatChat, false, ctx)
+	_, _, _, err := p.streamResponse(rec, upstream, StreamFormatChat, false, false, ctx)
 	if elapsed := time.Since(start); elapsed > 4*time.Second {
 		t.Fatalf("streamResponse kept reading after [DONE] for %s", elapsed)
 	}
